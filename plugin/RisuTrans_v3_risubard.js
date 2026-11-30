@@ -1,7 +1,7 @@
 //@api 3.0
 //@name RisuTrans
-//@display-name 📖 RisuTrans v3.4.2 +인풋확장
-//@version 3.4.2
+//@display-name 📖 RisuTrans v3.4.3 +인풋확장
+//@version 3.4.3
 //@arg translator_notes string "" "번역가의 노트 (프롬프트 내 {{slot::tnote}}로 삽입됨)"
 //@arg disable_safety int 1 "안전 필터 비활성화 (1=OFF, 0=ON)"
 (async () => {
@@ -1234,12 +1234,7 @@ The Translation section must contain the full {{slot::lang}} translation of the 
     let _inputTranslateButtonStatus = "초기화 대기";
     let _inputHandlerFn = null;
     let _inputHandlerRegistered = false;
-    let _pendingInputPreview = null;
-    let _inputTranslateCancelled = false;
-    let _loadingBarRef = null;
-    let _loadingBarCancelListenerId = null;
-    let _loadingBarCancelBtnRef = null;
-    let _inputHandlerGeneration = 0;
+    let _activeInputOperation = null;
     let showClearBtn = store.getItem(SHOW_CLEAR_BTN_KEY) === "true";
     let _sectionOpenState = {};
     let apiTemperature = (() => {
@@ -1433,20 +1428,19 @@ The Translation section must contain the full {{slot::lang}} translation of the 
     }
     function processPromptSlots(systemPrompt, userText) {
       let pp = _fixPromptTagTypos(systemPrompt),
-        pu = userText,
         ce = false;
       const notes = getTranslatorNotes();
       const nc = notes ? `\n\nTranslator's Notes:\n${notes}` : "";
-      if (pp.includes("{{slot::tnote}}")) pp = pp.replace(/\{\{slot::tnote\}\}/g, nc);
-      /* ★ 대상언어 슬롯 — 인풋 개선 프롬프트의 {{slot::lang}}을 대상언어로 치환 */
-      if (pp.includes("{{slot::lang}}")) pp = pp.replace(/\{\{slot::lang\}\}/g, getInputTlTargetLanguage());
-      if (pp.includes("{{slot::content}}")) {
-        pp = pp.replace(/\{\{slot::content\}\}/g, userText);
-        pu = null;
+      const hasNotesSlot = pp.includes("{{slot::tnote}}");
+      /* 한 번만 치환해 삽입된 본문/노트의 슬롯과 $ 문자열을 그대로 보존한다. */
+      pp = pp.replace(/\{\{slot::(tnote|lang|content)\}\}/g, (_, slot) => {
+        if (slot === "tnote") return nc;
+        if (slot === "lang") return getInputTlTargetLanguage();
         ce = true;
-      }
-      if (pp.includes("<|im_start|>") && notes && !systemPrompt.includes("{{slot::tnote}}")) pp += nc;
-      return { systemPrompt: pp, userText: pu, contentEmbedded: ce };
+        return userText;
+      });
+      if (pp.includes("<|im_start|>") && notes && !hasNotesSlot) pp += nc;
+      return { systemPrompt: pp, userText, contentEmbedded: ce };
     }
     function parseChatMLPrompt(promptText, userText) {
       if (!promptText.includes("<|im_start|>")) return { messages: null, systemPrompt: promptText };
@@ -2183,38 +2177,38 @@ The Translation section must contain the full {{slot::lang}} translation of the 
       return m === "custom" ? customVertexModel : m;
     }
     async function translateSingleChunk(systemPrompt, text) {
-      const sr = processPromptSlots(systemPrompt, text);
-      const pp = sr.systemPrompt,
-        pt = sr.userText || text;
-      if (currentApiType === "github-copilot") return await callGitHubCopilot_API(pp, pt, _getThinkingOpts());
-      if (currentApiType === "github-copilot-pat") return await callGitHubCopilotPat_API(pp, pt, _getThinkingOpts());
-      if (currentApiType === "vertex-ai-direct") return await callVertexAI_Directly(pp, pt, _getThinkingOpts());
-      if (currentApiType === "custom-api") return await callCustomAPI(customApiSettings, pp, pt);
+      if (currentApiType === "github-copilot") return await callGitHubCopilot_API(systemPrompt, text, _getThinkingOpts());
+      if (currentApiType === "github-copilot-pat") return await callGitHubCopilotPat_API(systemPrompt, text, _getThinkingOpts());
+      if (currentApiType === "vertex-ai-direct") return await callVertexAI_Directly(systemPrompt, text, _getThinkingOpts());
+      if (currentApiType === "custom-api") return await callCustomAPI(customApiSettings, systemPrompt, text);
       if (currentApiType === "openai") {
         if (!openaiApiKey) throw new Error("OpenAI API Key 필요");
         return await callOpenAICompatibleAPI(
           openaiApiUrl || "https://api.openai.com/v1/chat/completions",
           openaiApiKey,
           openaiModel,
-          pp,
-          pt,
+          systemPrompt,
+          text,
         );
       }
       if (currentApiType === "anthropic") {
         if (!anthropicApiKey) throw new Error("Anthropic API Key 필요");
-        return await callAnthropic_API(anthropicApiKey, anthropicModel, pp, pt);
+        return await callAnthropic_API(anthropicApiKey, anthropicModel, systemPrompt, text);
       }
       if (!cachedApiKey) throw new Error("Google AI Studio API Key 필요");
-      return await callGeminiAPI(cachedApiKey, _getGoogleModel(), pp, pt, _getThinkingOpts());
+      return await callGeminiAPI(cachedApiKey, _getGoogleModel(), systemPrompt, text, _getThinkingOpts());
     }
-    async function translateSingleChunkWithRetry(systemPrompt, text) {
+    async function translateSingleChunkWithRetry(systemPrompt, text, operation) {
       const retries = Math.min(Math.max(inputTlRetryCount, 0), 10);
       let lastErr = null;
       for (let i = 0; i <= retries; i++) {
-        if (_inputTranslateCancelled) throw new Error("cancelled");
+        _assertInputOperation(operation);
         try {
-          return await translateSingleChunk(systemPrompt, text);
+          const result = await translateSingleChunk(systemPrompt, text);
+          _assertInputOperation(operation);
+          return result;
         } catch (e) {
+          _assertInputOperation(operation);
           lastErr = e;
           if (i < retries) await new Promise((r) => setTimeout(r, 1e3));
         }
@@ -2809,14 +2803,14 @@ The Translation section must contain the full {{slot::lang}} translation of the 
       _widgetStartY = 0;
     const WIDGET_POS_KEY = "rt_widget_pos";
     const WIDGET_ATTR_KEY = "x-risutrans-widget";
-    function showWindow() {
-      Risuai.showContainer("fullscreen");
+    async function showWindow() {
+      await Risuai.showContainer("fullscreen");
       isWindowVisible = true;
       localStore.setItem(VISIBLE_KEY, "true");
       _removeWidget();
     }
-    function hideWindow() {
-      Risuai.hideContainer();
+    async function hideWindow() {
+      await Risuai.hideContainer();
       isWindowVisible = false;
       localStore.setItem(VISIBLE_KEY, "false");
     }
@@ -3598,6 +3592,7 @@ The Translation section must contain the full {{slot::lang}} translation of the 
     async function toggleInputTranslateQuickState() {
       inputTranslateQuickEnabled = !inputTranslateQuickEnabled;
       store.setItem(INPUT_TRANSLATE_QUICK_KEY, inputTranslateQuickEnabled ? "true" : "false");
+      if (!inputTranslateQuickEnabled) _cancelInputOperation();
       await syncInputTranslateButton();
     }
     async function styleInputTranslateDomButton(button) {
@@ -3790,7 +3785,7 @@ The Translation section must contain the full {{slot::lang}} translation of the 
       if (!ctx) return { prompt, content };
       const histRe = /<history>\s*<\/history>/i;
       if (prompt && histRe.test(prompt)) {
-        return { prompt: prompt.replace(histRe, "<history>\n" + ctx + "\n</history>"), content };
+        return { prompt: prompt.replace(histRe, () => "<history>\n" + ctx + "\n</history>"), content };
       }
       /* 라벨은 영어로(번역 프롬프트가 영어 → 토큰 절약 + "참고용/번역대상" 구분 명확).
        앞 블록은 참고 맥락, 마지막 블록만 번역 대상임을 표시 */
@@ -4063,55 +4058,81 @@ The Translation section must contain the full {{slot::lang}} translation of the 
 
     /* 방식 → 최종 전송 페이로드 */
     function buildInputPayload(method, original, result) {
-      if (method === "improve") {
-        /* 번역문이 계약이다. 번역문이 없으면 원문을 보낸다
-           (개선된 원문 언어를 대상 언어 자리에 보내면 안 된다). */
-        const translation = _extractImprovedTranslation(result);
-        return translation && translation.trim() ? translation : original;
+      const translation = method === "improve" ? _extractImprovedTranslation(result) : result;
+      if (typeof translation !== "string" || !translation.trim()) {
+        throw new Error(
+          method === "improve"
+            ? "개선 결과에 완전한 Translation(번역) 섹션이 없습니다. 결과를 확인한 뒤 다시 시도해 주세요."
+            : "번역 결과가 비어 있습니다. 다시 시도해 주세요.",
+        );
       }
-      /* plain */
-      return result;
+      return translation;
     }
 
     /* 인풋개선 출력에서 번역문 추출: "## Translation" 섹션 → 없음 */
     function _extractImprovedTranslation(result) {
       const section = _extractHeadedSection(String(result || ""), ["translation", "translated", "번역"]);
-      return section ? _stripStrayFence(section) : null;
+      return section === null ? null : _stripStrayFence(section);
     }
 
-    /* 헤딩 섹션 본문 추출: 제목 다음부터 다음 헤딩 직전까지 */
+    /* 코드 펜스 밖에서만 섹션 헤딩을 찾고, 닫히지 않은 펜스는 거부한다. */
     function _extractHeadedSection(raw, names) {
-      const re = /^[ \t]*(?:#{1,6}[ \t]*)?\**[ \t]*([^\n*]{1,40}?)[ \t]*\**\s*:?[ \t]*$/gim;
+      const lines = raw.split(/(?<=\n)/);
       const wanted = names.map((n) => n.toLowerCase());
-      let match = null;
-      let found = null;
-      while ((match = re.exec(raw)) !== null) {
-        const label = match[1].trim().toLowerCase();
-        if (wanted.some((w) => label === w || label.startsWith(w + " ") || label.startsWith(w + ":"))) {
-          found = match;
-          break;
+      const heading = /^[ \t]*(?:#{1,6}[ \t]*)?\**[ \t]*([^\r\n*]{1,40}?)[ \t]*\**[ \t]*:?[ \t]*$/i;
+      let start = -1;
+      let fence = null;
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].replace(/\r?\n$/, "");
+        const marker = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+        if (fence) {
+          if (
+            marker &&
+            marker[1][0] === fence[0] &&
+            marker[1].length >= fence.length &&
+            !marker[2].trim()
+          ) {
+            fence = null;
+          }
+          continue;
+        }
+        if (marker) {
+          fence = marker[1];
+          continue;
+        }
+        if (start === -1) {
+          const match = line.match(heading);
+          if (!match) continue;
+          const label = match[1].trim().toLowerCase();
+          if (wanted.some((w) => label === w || label.startsWith(w + " ") || label.startsWith(w + ":"))) {
+            start = i + 1;
+          }
+        } else if (/^[ \t]*#{1,6}[ \t]+\S|^[ \t]*\*\*[^*\r\n]{1,40}\*\*[ \t]*$/.test(line)) {
+          return lines.slice(start, i).join("");
         }
       }
-      if (!found) return null;
-      let rest = raw.slice(found.index + found[0].length);
-      const next = rest.search(/\n[ \t]*#{1,6}[ \t]+\S|\n[ \t]*\*\*[^*\n]{1,40}\*\*[ \t]*\n/);
-      if (next !== -1) rest = rest.slice(0, next);
-      return rest.trim() ? rest : null;
+      return start === -1 || fence ? null : lines.slice(start).join("");
     }
 
     function _stripStrayFence(text) {
-      /* 섹션 본문은 개행으로 시작하므로 앞뒤 공백을 먼저 걷어낸 뒤 펜스를 벗긴다 */
-      return String(text || "")
-        .replace(/^\s+/, "")
-        .replace(/^[ \t]*`{3,}[^\n]*\n?/, "")
-        .replace(/\s+$/, "")
-        .replace(/\n?[ \t]*`{3,}[ \t]*$/, "")
-        .replace(/\s+$/, "");
+      const section = String(text || "").trim();
+      const lines = section.split(/(?<=\n)/);
+      const opening = lines[0].replace(/\r?\n$/, "").match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+      if (!opening) return section;
+      for (let i = 1; i < lines.length; i++) {
+        const closing = lines[i].replace(/\r?\n$/, "").match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/);
+        if (closing && closing[1][0] === opening[1][0] && closing[1].length >= opening[1].length) {
+          /* 뒤에 본문이 더 있으면 실제 코드 블록이므로 펜스를 보존한다. */
+          return i === lines.length - 1 ? lines.slice(1, i).join("").replace(/\r?\n$/, "") : section;
+        }
+      }
+      return null;
     }
 
     /* 방식 실행: 프롬프트 선택 + 컨텍스트 주입 + 번역 */
-    async function _runInputMethod(method, content, turnsOverride) {
+    async function _runInputMethod(method, content, turnsOverride, operation) {
       await refreshCachedArgs();
+      _assertInputOperation(operation);
       const basePrompt =
         method === "improve"
           ? inputImprovePrompt && inputImprovePrompt.trim()
@@ -4121,12 +4142,14 @@ The Translation section must contain the full {{slot::lang}} translation of the 
             ? getPresetPromptById(inputTlPresetId)
             : getInputTranslatePrompt();
       const applied = await _applyInputContext(basePrompt, content, turnsOverride);
+      _assertInputOperation(operation);
       const withWiki = await _applyInputTlWikiContext(applied.prompt, content);
+      _assertInputOperation(operation);
       /* 이 호출에서 네트워크로 실제 나가는 본문을 붙잡는다(디버그 로그용) */
       const capture = { url: "", body: "" };
       _llmCapture = capture;
       try {
-        const result = await translateSingleChunkWithRetry(withWiki.prompt, applied.content);
+        const result = await translateSingleChunkWithRetry(withWiki.prompt, applied.content, operation);
         return {
           prompt: withWiki.prompt,
           content: applied.content,
@@ -4136,24 +4159,55 @@ The Translation section must contain the full {{slot::lang}} translation of the 
           llm: capture,
         };
       } finally {
-        _llmCapture = null;
+        if (_llmCapture === capture) _llmCapture = null;
       }
     }
 
-    /* 미리보기 대기 중 창 닫힘 → 전송 차단(취소와 동일) */
-    function _closeInputWindowGuarded() {
-      if (_pendingInputPreview) {
-        _inputTranslateCancelled = true;
-        _pendingInputPreview = null;
-        _hideInputSendCancel();
-        _showInputToast("✕ 전송 취소됨 (검수 닫음)");
+    function _inputCancellationError() {
+      const error = new Error("입력 전송이 취소되었습니다.");
+      error.name = "AbortError";
+      return error;
+    }
+
+    function _assertInputOperation(operation) {
+      if (_activeInputOperation !== operation) throw _inputCancellationError();
+    }
+
+    function _setWorkbenchBusy(busy) {
+      for (const id of ["rt-btn-send", "rt-btn-input-translate-action", "rt-btn-input-improve-action",
+        "rt-input", "rt-input-clear-btn", "rt-input-ctx-toggle"]) {
+        const element = document.getElementById(id);
+        if (element) element.disabled = busy;
       }
-      hideWindow();
+      const output = document.getElementById("rt-output");
+      if (output) output.readOnly = busy;
+    }
+
+    function _finishInputOperation(operation, error, text) {
+      if (_activeInputOperation !== operation) return;
+      _activeInputOperation = null;
+      _hideInputLoadingBar(operation);
+      _setWorkbenchBusy(false);
+      _hideInputSendCancel();
+      if (error) operation.reject(error);
+      else operation.resolve(text);
+    }
+
+    function _cancelInputOperation() {
+      if (_activeInputOperation) _finishInputOperation(_activeInputOperation, _inputCancellationError());
+    }
+
+    /* 미리보기 대기 중 창 닫힘 → 전송 차단(취소와 동일) */
+    async function _closeInputWindowGuarded() {
+      const cancelled = !!_activeInputOperation;
+      _cancelInputOperation();
+      await hideWindow();
+      if (cancelled) _showInputToast("전송이 취소되었습니다.");
     }
 
     /* 작업대 모달: 원문/결과 박스 + [번역][개선] + [전송][취소] */
     let _workbenchMethod = "plain";
-    function _showInputWorkbench(originalText, method, result, errorMsg) {
+    async function _showInputWorkbench(originalText, method, result, errorMsg) {
       _workbenchMethod = method;
       const input = document.getElementById("rt-input");
       const output = document.getElementById("rt-output");
@@ -4169,7 +4223,8 @@ The Translation section must contain the full {{slot::lang}} translation of the 
       if (actions) actions.style.display = "flex";
       _showWorkbenchControls();
       _wireWorkbenchButtons();
-      showWindow();
+      _setWorkbenchBusy(false);
+      await showWindow();
       switchToView("main");
     }
 
@@ -4194,39 +4249,28 @@ The Translation section must contain the full {{slot::lang}} translation of the 
     }
 
     async function _workbenchReRun(method) {
+      const operation = _activeInputOperation;
+      if (!operation || operation.busy) return;
       const input = document.getElementById("rt-input");
       const output = document.getElementById("rt-output");
       const src = input ? input.value : "";
       if (!src || !src.trim()) return;
-      _inputTranslateCancelled = false;
-      if (output) {
-        output.value = method === "improve" ? "🔧 개선 중..." : "🌐 번역 중...";
-        output.readOnly = true;
-      }
-      await _showInputLoadingBar();
+      operation.busy = true;
+      _setWorkbenchBusy(true);
+      if (output) output.value = method === "improve" ? "개선 중..." : "번역 중...";
       try {
-        /* 📎 맥락 토글: 켜짐=설정 턴 수(0이면 4) / 꺼짐=0 */
+        await _showInputLoadingBar(operation);
+        _assertInputOperation(operation);
         const ctxChk = document.getElementById("rt-input-ctx-toggle");
         const ctxOn = ctxChk ? ctxChk.checked : inputTlContextTurns > 0;
         const turnsOverride = ctxOn ? (inputTlContextTurns > 0 ? inputTlContextTurns : 4) : 0;
         const { prompt: fp, content: fc, result, wiki, canonNames, llm } = await _runInputMethod(
-          method,
-          src,
-          turnsOverride,
+          method, src, turnsOverride, operation,
         );
-        await _hideInputLoadingBar();
-        if (_inputTranslateCancelled) {
-          _inputTranslateCancelled = false;
-          _showInputToast("✕ 취소됨");
-          if (output) output.readOnly = false;
-          return;
-        }
+        _assertInputOperation(operation);
         _workbenchMethod = method;
         const shown = method === "plain" ? applyPreserveQuotes(src, result) : result;
-        if (output) {
-          output.value = shown;
-          output.readOnly = false;
-        }
+        if (output) output.value = shown;
         _logInputTranslate({
           mode: "검수:" + method,
           llm: llm,
@@ -4237,10 +4281,12 @@ The Translation section must contain the full {{slot::lang}} translation of the 
           canonNames: formatCanonNamesLogLine(canonNames),
         });
       } catch (e) {
-        await _hideInputLoadingBar();
-        if (output) {
-          output.value = "❌ " + (e.message || "실패");
-          output.readOnly = false;
+        if (_activeInputOperation === operation && output) output.value = "❌ " + (e.message || "실패");
+      } finally {
+        await _hideInputLoadingBar(operation);
+        if (_activeInputOperation === operation) {
+          operation.busy = false;
+          _setWorkbenchBusy(false);
         }
       }
     }
@@ -4252,120 +4298,88 @@ The Translation section must contain the full {{slot::lang}} translation of the 
       if (bi) bi.onclick = () => _workbenchReRun("improve");
       const send = document.getElementById("rt-btn-send");
       if (send)
-        send.onclick = () => {
-          const output = document.getElementById("rt-output");
-          const input = document.getElementById("rt-input");
-          const original = input ? input.value : "";
-          const result = output ? output.value : "";
+        send.onclick = async () => {
+          const operation = _activeInputOperation;
+          if (!operation || operation.busy) return;
+          const original = document.getElementById("rt-input")?.value || "";
+          const result = document.getElementById("rt-output")?.value || "";
           if (result.trim().startsWith("❌")) return;
-          const payload = buildInputPayload(_workbenchMethod, original, result);
-          _logInputTranslate({
-            mode: "검수전송:" + _workbenchMethod,
-            content: original,
-            result: payload,
-            error: payload === original && result.trim() ? "추출 실패 → 원문 전송" : "",
-          });
-          if (payload && payload.trim()) _resolveInputPreview(payload);
-          _hideInputSendCancel();
-          hideWindow();
-          _showInputToast("📤 전송됨");
+          try {
+            const payload = buildInputPayload(_workbenchMethod, original, result);
+            operation.busy = true;
+            _setWorkbenchBusy(true);
+            await hideWindow();
+            _assertInputOperation(operation);
+            _logInputTranslate({ mode: "검수전송:" + _workbenchMethod, content: original, result: payload });
+            _finishInputOperation(operation, null, payload);
+          } catch (e) {
+            if (_activeInputOperation === operation) {
+              operation.busy = false;
+              _setWorkbenchBusy(false);
+              _showInputToast(e.message || "전송할 번역문을 확인해 주세요.");
+            }
+          }
         };
       const cancel = document.getElementById("rt-btn-cancel-input");
-      if (cancel) cancel.onclick = () => _closeInputWindowGuarded();
+      if (cancel) cancel.onclick = _closeInputWindowGuarded;
     }
 
-    /* 검수 흐름: 초기 방식 실행 → 작업대 모달 → 전송 대기 */
-    async function _inputReviewFlow(content) {
-      const myGen = ++_inputHandlerGeneration;
-      if (_pendingInputPreview) {
-        const old = _pendingInputPreview;
-        _pendingInputPreview = null;
-        old(content);
-      }
-      _inputTranslateCancelled = false;
-      await _showInputLoadingBar();
-      if (myGen !== _inputHandlerGeneration) return new Promise(function () {});
-      let result = "",
-        errorMsg = "";
+    /* 취소는 훅을 즉시 종료한다. 늦게 도착한 응답은 해당 작업만 정리한다. */
+    async function _prepareInputOperation(operation, content) {
+      const method = operation.method;
+      const mode = (operation.review ? "검수:" : "즉시:") + method;
+      let result = "", failure = null;
       try {
-        const r = await _runInputMethod(inputTlMethod, content);
-        result = inputTlMethod === "plain" ? applyPreserveQuotes(content, r.result) : r.result;
+        await _showInputLoadingBar(operation);
+        _assertInputOperation(operation);
+        const r = await _runInputMethod(method, content, undefined, operation);
+        _assertInputOperation(operation);
+        result = method === "plain" ? applyPreserveQuotes(content, r.result) : r.result;
         _logInputTranslate({
-          mode: "검수:" + inputTlMethod,
-          llm: r.llm,
-          result: result,
+          mode: mode, llm: r.llm, result: result,
           wiki: formatInputTlWikiLogLine(r.wiki),
           canonNames: formatCanonNamesLogLine(r.canonNames),
         });
       } catch (e) {
-        if (e && e.message === "cancelled") errorMsg = "";
-        else {
-          errorMsg = e.message || "번역 실패";
-          _logInputTranslate({ mode: "검수", content: content, error: errorMsg });
-        }
+        failure = e;
+        if (_activeInputOperation === operation)
+          _logInputTranslate({ mode: mode, content: content, error: e.message || "번역 실패" });
+      } finally {
+        await _hideInputLoadingBar(operation);
       }
-      await _hideInputLoadingBar();
-      if (myGen !== _inputHandlerGeneration) return new Promise(function () {});
-      if (_inputTranslateCancelled) {
-        _inputTranslateCancelled = false;
-        return new Promise(function () {});
+      if (_activeInputOperation !== operation) return;
+      if (operation.review) {
+        operation.busy = false;
+        await _showInputWorkbench(content, method, result, failure?.message);
+      } else {
+        if (failure) throw failure;
+        _finishInputOperation(operation, null, buildInputPayload(method, content, result));
       }
-      return new Promise(function (resolve) {
-        _pendingInputPreview = resolve;
-        _showInputWorkbench(content, inputTlMethod, result, errorMsg);
-      });
     }
 
-    /* 단일 코어 — register/init 양쪽이 위임. 직교 3축 모델로 동작 */
     async function _inputTranslateCore(content) {
       if (inputTranslateMode === 0 || !inputTranslateQuickEnabled) return content;
       if (!content || !content.trim()) return content;
       if (inputTlKoreanOnly && !/[가-힣]/.test(content)) return content;
-      _inputTranslateCancelled = false;
-      if (inputTlReview) return _inputReviewFlow(content);
-      /* 즉시 전송 */
-      await _showInputLoadingBar();
-      try {
-        const { result, wiki, canonNames, llm } = await _runInputMethod(inputTlMethod, content);
-        await _hideInputLoadingBar();
-        if (_inputTranslateCancelled) {
-          _inputTranslateCancelled = false;
-          _showInputToast("✕ 전송 취소됨");
-          _logInputTranslate({ mode: "즉시:" + inputTlMethod, llm: llm, error: "cancelled (전송 차단)" });
-          return new Promise(function () {});
-        }
-        const refined = inputTlMethod === "plain" ? applyPreserveQuotes(content, result) : result;
-        const payload = buildInputPayload(inputTlMethod, content, refined);
-        _logInputTranslate({
-          mode: "즉시:" + inputTlMethod,
-          llm: llm,
-          result: payload,
-          wiki: formatInputTlWikiLogLine(wiki),
-          canonNames: formatCanonNamesLogLine(canonNames),
-        });
-        return payload;
-      } catch (e) {
-        await _hideInputLoadingBar();
-        if (e && e.message === "cancelled") {
-          _inputTranslateCancelled = false;
-          _showInputToast("✕ 전송 취소됨");
-          return new Promise(function () {});
-        }
-        console.error("RisuTrans InputTL failed:", e.message);
-        _logInputTranslate({ mode: "즉시", content: content, error: e.message });
-        return content;
-      }
+      _cancelInputOperation();
+      return new Promise((resolve, reject) => {
+        const operation = {
+          resolve, reject, method: inputTlMethod, review: inputTlReview, busy: true, loadingBar: null,
+        };
+        _activeInputOperation = operation;
+        _prepareInputOperation(operation, content).catch((error) => _finishInputOperation(operation, error));
+      });
     }
 
-    function registerInputTranslateHandler() {
+    async function registerInputTranslateHandler() {
       if (_inputHandlerRegistered) return true;
       try {
         if (typeof Risuai.addRisuScriptHandler !== "function") {
           console.log("RisuTrans: addRisuScriptHandler not available");
           return false;
         }
-        _inputHandlerFn = (content) => _inputTranslateCore(content);
-        Risuai.addRisuScriptHandler("input", _inputHandlerFn);
+        if (!_inputHandlerFn) _inputHandlerFn = (content) => _inputTranslateCore(content);
+        await Risuai.addRisuScriptHandler("input", _inputHandlerFn);
         _inputHandlerRegistered = true;
         console.log("RisuTrans: Input translate handler registered ✅");
         return true;
@@ -4374,107 +4388,67 @@ The Translation section must contain the full {{slot::lang}} translation of the 
         return false;
       }
     }
-    function unregisterInputTranslateHandler() {
+    async function unregisterInputTranslateHandler() {
       if (!_inputHandlerRegistered || !_inputHandlerFn) return;
       try {
         if (typeof Risuai.removeRisuScriptHandler === "function") {
-          Risuai.removeRisuScriptHandler("input", _inputHandlerFn);
+          await Risuai.removeRisuScriptHandler("input", _inputHandlerFn);
         }
       } catch (e) {}
       _inputHandlerRegistered = false;
       _inputHandlerFn = null;
       console.log("RisuTrans: Input translate handler removed");
     }
-    async function _showInputLoadingBar() {
-      _inputTranslateCancelled = false;
-      await _hideInputLoadingBar();
+    async function _showInputLoadingBar(operation) {
+      _assertInputOperation(operation);
+      const loading = {};
+      operation.loadingBar = loading;
       try {
         const tc = getThemeColors();
         const doc = await Risuai.getRootDocument();
-        _loadingBarRef = await doc.createElement("div");
-        await _loadingBarRef.setStyle("position", "fixed");
-        await _loadingBarRef.setStyle("bottom", "20px");
-        await _loadingBarRef.setStyle("left", "50%");
-        await _loadingBarRef.setStyle("transform", "translateX(-50%)");
-        await _loadingBarRef.setStyle("z-index", "2147483647");
-        await _loadingBarRef.setStyle("display", "flex");
-        await _loadingBarRef.setStyle("align-items", "center");
-        await _loadingBarRef.setStyle("gap", "10px");
-        await _loadingBarRef.setStyle("padding", "8px 18px");
-        await _loadingBarRef.setStyle("border-radius", "10px");
-        await _loadingBarRef.setStyle("background", tc.bgPrimary);
-        await _loadingBarRef.setStyle("border", "1px solid " + tc.border);
-        await _loadingBarRef.setStyle("font-size", "12px");
-        await _loadingBarRef.setStyle("color", tc.textPrimary);
-        await _loadingBarRef.setStyle(
-          "font-family",
-          "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans KR', sans-serif",
+        const bar = loading.element = await doc.createElement("div");
+        await bar.setStyleAttribute(
+          `position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:2147483647;display:flex;align-items:center;gap:10px;padding:8px 18px;border-radius:10px;background:${tc.bgPrimary};border:1px solid ${tc.border};font-size:12px;color:${tc.textPrimary};font-family:sans-serif;box-shadow:0 4px 16px rgba(0,0,0,0.18);`,
         );
-        await _loadingBarRef.setStyle("box-shadow", "0 4px 16px rgba(0,0,0,0.18)");
         const textEl = await doc.createElement("span");
-        await textEl.setTextContent("📖 번역 중...");
-        await _loadingBarRef.appendChild(textEl);
-        const cancelBtn = await doc.createElement("button");
-        _loadingBarCancelBtnRef = cancelBtn;
-        await cancelBtn.setTextContent("✕ 취소");
-        await cancelBtn.setStyle("padding", "4px 10px");
-        await cancelBtn.setStyle("border-radius", "6px");
-        await cancelBtn.setStyle("border", "1px solid #dc3545");
-        await cancelBtn.setStyle("background", "#dc3545");
-        await cancelBtn.setStyle("color", "#fff");
-        await cancelBtn.setStyle("font-size", "11px");
-        await cancelBtn.setStyle("font-weight", "500");
-        await cancelBtn.setStyle("cursor", "pointer");
-        await cancelBtn.setStyle("font-family", "inherit");
-        _loadingBarCancelListenerId = await cancelBtn.addEventListener("click", async function () {
-          _inputTranslateCancelled = true;
-          console.log("RisuTrans: Input translation cancelled by user");
+        await textEl.setTextContent("번역 중...");
+        await bar.appendChild(textEl);
+        const cancelBtn = loading.cancelButton = await doc.createElement("button");
+        await cancelBtn.setTextContent("취소");
+        await cancelBtn.setStyleAttribute(
+          "padding:4px 10px;border-radius:6px;border:1px solid #dc3545;background:#dc3545;color:#fff;font-size:11px;font-weight:500;cursor:pointer;font-family:inherit;",
+        );
+        loading.listenerId = await cancelBtn.addEventListener("click", () => {
+          if (_activeInputOperation === operation) return _closeInputWindowGuarded();
         });
-        await _loadingBarRef.appendChild(cancelBtn);
+        await bar.appendChild(cancelBtn);
         const body = await doc.querySelector("body");
-        if (body) await body.appendChild(_loadingBarRef);
+        if (body && _activeInputOperation === operation) await body.appendChild(bar);
       } catch (e) {
+        await _removeInputLoadingBar(loading);
         console.log("RisuTrans: Loading bar error:", e.message);
+      } finally {
+        if (_activeInputOperation !== operation) await _removeInputLoadingBar(loading);
       }
     }
-    async function _hideInputLoadingBar() {
+
+    async function _removeInputLoadingBar(loading) {
+      if (!loading) return;
       try {
-        if (_loadingBarCancelListenerId && _loadingBarCancelBtnRef) {
-          try {
-            await _loadingBarCancelBtnRef.removeEventListener("click", _loadingBarCancelListenerId);
-          } catch (e2) {}
-        }
-        _loadingBarCancelListenerId = null;
-        _loadingBarCancelBtnRef = null;
-        if (_loadingBarRef) {
-          await _loadingBarRef.remove();
-          _loadingBarRef = null;
-        }
+        if (loading.listenerId && loading.cancelButton)
+          await loading.cancelButton.removeEventListener("click", loading.listenerId);
+      } catch (e) {}
+      try {
+        if (loading.element) await loading.element.remove();
       } catch (e) {
         console.log("RisuTrans: Failed to remove loading bar:", e.message);
       }
     }
-    function _showInputResultInMain(originalText, translatedText, errorMsg) {
-      console.log("RisuTrans: _showInputResultInMain called, gen=" + _inputHandlerGeneration);
-      const input = document.getElementById("rt-input");
-      const output = document.getElementById("rt-output");
-      const actions = document.getElementById("rt-out-actions");
-      const sendBtn = document.getElementById("rt-btn-send");
-      const cancelBtn = document.getElementById("rt-btn-cancel-input");
-      if (input) input.value = originalText || "";
-      if (output) {
-        output.value = translatedText || (errorMsg ? "❌ " + errorMsg : "");
-        output.style.display = "block";
-        output.readOnly = false;
-        var og3 = document.getElementById("rt-output-grip");
-        if (og3) og3.style.display = "";
-      }
-      if (actions) actions.style.display = "flex";
-      if (sendBtn) sendBtn.style.display = "";
-      if (cancelBtn) cancelBtn.style.display = "";
-      showWindow();
-      switchToView("main");
-      console.log("RisuTrans: _showInputResultInMain completed, window shown");
+
+    async function _hideInputLoadingBar(operation) {
+      const loading = operation.loadingBar;
+      operation.loadingBar = null;
+      await _removeInputLoadingBar(loading);
     }
     function _hideInputSendCancel() {
       [
@@ -4490,16 +4464,6 @@ The Translation section must contain the full {{slot::lang}} translation of the 
       /* 메인 수동 번역 버튼 복원 */
       const mainTr = document.getElementById("rt-btn-translate");
       if (mainTr) mainTr.style.display = "";
-    }
-    function _resolveInputPreview(text) {
-      if (_pendingInputPreview) {
-        const r = _pendingInputPreview;
-        _pendingInputPreview = null;
-        r(text);
-      }
-    }
-    function _cancelInputPreview() {
-      _pendingInputPreview = null;
     }
     async function renderSettingsView() {
       const sv = document.getElementById("rt-view-settings");
@@ -4603,7 +4567,7 @@ The Translation section must contain the full {{slot::lang}} translation of the 
         )
         .join(
           "",
-        )}\n            </select>\n            <div id="rt-target-lang-custom-wrap" style="margin-top:6px;${currentTargetLang === "custom" ? "" : "display:none"}">\n                <input class="rt-inp" id="rt-target-lang-custom" value="${escapeHtml(customTargetLang)}" placeholder="언어 이름 입력 (예: Spanish, French, Vietnamese...)">\n            </div>\n            <div id="rt-dict-lang-display" style="margin-top:4px;font-size:10.5px;color:var(--rt-text2)">현재 검색 대상 언어: <b>${escapeHtml(getTargetLanguage())}</b></div>\n            <div style="display:flex;align-items:center;gap:6px;margin-top:8px">\n                <input type="checkbox" id="rt-dict-bardwiki-chk" ${dictBardWikiEnabled ? "checked" : ""}>\n                <label for="rt-dict-bardwiki-chk" style="font-size:11.5px;color:var(--rt-text2);cursor:pointer">BardWiki 문서를 사전 근거로 사용</label>\n            </div>\n            <div style="font-size:10.5px;color:var(--rt-text2);margin-top:4px;line-height:1.5;opacity:0.7">\n                현재 챗의 BardWiki에서 검색어와 제목·별칭·본문이 일치하는 문서를 찾아 정본 근거로 프롬프트에 넣습니다. 일치 문서가 없으면 일반 사전 정의로 답합니다. BardWiki API가 없는 환경에서는 자동으로 건너뜁니다.\n            </div>\n        </div>\n    </div>\n    \x3c!-- ⚙ 기타 섹션 --\x3e\n    <div class="rt-sec" id="rt-sec-misc">\n        <div class="rt-sec-title" style="cursor:pointer;display:flex;justify-content:space-between;align-items:center" id="rt-sec-misc-header">\n            ⚙ 기타\n            <span style="font-size:11px;color:var(--rt-text2);opacity:0.5;font-weight:normal" id="rt-sec-misc-arrow">▶</span>\n        </div>\n        <div id="rt-sec-misc-body" style="display:none">\n            <div class="rt-label" style="font-weight:bold;margin-bottom:4px">청크 설정</div>\n            <label class="rt-ckw"><input type="checkbox" id="rt-chunk-mode"${chunkModeEnabled ? " checked" : ""}> 긴 텍스트 자동 분할</label>\n            <div class="rt-row" style="margin-top:6px">\n                <div class="rt-label" style="margin-bottom:0">청크 크기 (자)</div>\n                <input class="rt-inp" type="number" id="rt-chunk-size" value="${chunkSize}" style="width:100px" min="500" max="30000">\n            </div>\n            <div class="rt-divider" style="margin:12px 0"></div>\n            <div class="rt-label" style="font-weight:bold;margin-bottom:4px">접근성</div>\n            <div style="font-size:10.5px;color:var(--rt-text2);margin-bottom:4px;opacity:0.8">실행 버전: <b>v3.4.2</b> · 입력 버튼 방식: mainDom 호환 모드</div>\n            <div style="font-size:10.5px;color:var(--rt-text2);margin-bottom:7px;opacity:0.8">진단 상태: <b>${escapeHtml(_inputTranslateButtonStatus)}</b></div>\n            <label class="rt-ckw"><input type="checkbox" id="rt-show-input-translate-btn"${showInputTranslateButton ? " checked" : ""}> 채팅 입력창 인풋 번역 빠른 토글 표시</label>\n            <div style="font-size:10.5px;color:var(--rt-text2);margin-top:3px;margin-bottom:8px;opacity:0.7">인풋 자동 번역이 활성화된 동안 입력창 왼쪽에 ON/OFF 버튼을 표시합니다</div>\n            <label class="rt-ckw"><input type="checkbox" id="rt-show-clear-btn"${showClearBtn ? " checked" : ""}> 텍스트 지우기 버튼 표시</label>\n            <div style="font-size:10.5px;color:var(--rt-text2);margin-top:3px;opacity:0.7">메인 탭 텍스트 입력창 우측 상단에 지우기 버튼을 표시합니다</div>\n        </div>\n    </div>\n\n    \x3c!-- Theme --\x3e\n    <div class="rt-sec">\n        <div class="rt-sec-title">🎨 테마</div>\n        <div class="rt-row">\n            <button class="rt-btn rt-bs rt-bsm" id="rt-btn-theme-open">🎨 테마 설정 열기</button>\n            <button class="rt-btn rt-bs rt-bsm" id="rt-btn-theme-toggle">${currentThemeMode === "dark" ? "☀️ 라이트" : "🌙 다크"}</button>\n        </div>\n    </div>\n\n    \x3c!-- Backup/Restore --\x3e\n    <div class="rt-sec">\n        <div class="rt-sec-title">💾 백업/복원</div>\n        <div class="rt-row">\n            <button class="rt-btn rt-bs rt-bsm" id="rt-btn-export">📤 내보내기</button>\n            <button class="rt-btn rt-bs rt-bsm" id="rt-btn-export-masked">📤 내보내기 (키 마스킹)</button>\n            <button class="rt-btn rt-bs rt-bsm" id="rt-btn-import">📥 가져오기</button>\n        </div>\n        <div id="rt-backup-status" class="rt-status" style="display:none;margin-top:6px"></div>\n    </div>\n\n    <div style="text-align:center;margin-top:8px;font-size:11px;color:var(--rt-text2)">\n        RisuTrans v3.4.2 | API 3.0\n    </div>\n    `;
+        )}\n            </select>\n            <div id="rt-target-lang-custom-wrap" style="margin-top:6px;${currentTargetLang === "custom" ? "" : "display:none"}">\n                <input class="rt-inp" id="rt-target-lang-custom" value="${escapeHtml(customTargetLang)}" placeholder="언어 이름 입력 (예: Spanish, French, Vietnamese...)">\n            </div>\n            <div id="rt-dict-lang-display" style="margin-top:4px;font-size:10.5px;color:var(--rt-text2)">현재 검색 대상 언어: <b>${escapeHtml(getTargetLanguage())}</b></div>\n            <div style="display:flex;align-items:center;gap:6px;margin-top:8px">\n                <input type="checkbox" id="rt-dict-bardwiki-chk" ${dictBardWikiEnabled ? "checked" : ""}>\n                <label for="rt-dict-bardwiki-chk" style="font-size:11.5px;color:var(--rt-text2);cursor:pointer">BardWiki 문서를 사전 근거로 사용</label>\n            </div>\n            <div style="font-size:10.5px;color:var(--rt-text2);margin-top:4px;line-height:1.5;opacity:0.7">\n                현재 챗의 BardWiki에서 검색어와 제목·별칭·본문이 일치하는 문서를 찾아 정본 근거로 프롬프트에 넣습니다. 일치 문서가 없으면 일반 사전 정의로 답합니다. BardWiki API가 없는 환경에서는 자동으로 건너뜁니다.\n            </div>\n        </div>\n    </div>\n    \x3c!-- ⚙ 기타 섹션 --\x3e\n    <div class="rt-sec" id="rt-sec-misc">\n        <div class="rt-sec-title" style="cursor:pointer;display:flex;justify-content:space-between;align-items:center" id="rt-sec-misc-header">\n            ⚙ 기타\n            <span style="font-size:11px;color:var(--rt-text2);opacity:0.5;font-weight:normal" id="rt-sec-misc-arrow">▶</span>\n        </div>\n        <div id="rt-sec-misc-body" style="display:none">\n            <div class="rt-label" style="font-weight:bold;margin-bottom:4px">청크 설정</div>\n            <label class="rt-ckw"><input type="checkbox" id="rt-chunk-mode"${chunkModeEnabled ? " checked" : ""}> 긴 텍스트 자동 분할</label>\n            <div class="rt-row" style="margin-top:6px">\n                <div class="rt-label" style="margin-bottom:0">청크 크기 (자)</div>\n                <input class="rt-inp" type="number" id="rt-chunk-size" value="${chunkSize}" style="width:100px" min="500" max="30000">\n            </div>\n            <div class="rt-divider" style="margin:12px 0"></div>\n            <div class="rt-label" style="font-weight:bold;margin-bottom:4px">접근성</div>\n            <div style="font-size:10.5px;color:var(--rt-text2);margin-bottom:4px;opacity:0.8">실행 버전: <b>v3.4.3</b> · 입력 버튼 방식: mainDom 호환 모드</div>\n            <div style="font-size:10.5px;color:var(--rt-text2);margin-bottom:7px;opacity:0.8">진단 상태: <b>${escapeHtml(_inputTranslateButtonStatus)}</b></div>\n            <label class="rt-ckw"><input type="checkbox" id="rt-show-input-translate-btn"${showInputTranslateButton ? " checked" : ""}> 채팅 입력창 인풋 번역 빠른 토글 표시</label>\n            <div style="font-size:10.5px;color:var(--rt-text2);margin-top:3px;margin-bottom:8px;opacity:0.7">인풋 자동 번역이 활성화된 동안 입력창 왼쪽에 ON/OFF 버튼을 표시합니다</div>\n            <label class="rt-ckw"><input type="checkbox" id="rt-show-clear-btn"${showClearBtn ? " checked" : ""}> 텍스트 지우기 버튼 표시</label>\n            <div style="font-size:10.5px;color:var(--rt-text2);margin-top:3px;opacity:0.7">메인 탭 텍스트 입력창 우측 상단에 지우기 버튼을 표시합니다</div>\n        </div>\n    </div>\n\n    \x3c!-- Theme --\x3e\n    <div class="rt-sec">\n        <div class="rt-sec-title">🎨 테마</div>\n        <div class="rt-row">\n            <button class="rt-btn rt-bs rt-bsm" id="rt-btn-theme-open">🎨 테마 설정 열기</button>\n            <button class="rt-btn rt-bs rt-bsm" id="rt-btn-theme-toggle">${currentThemeMode === "dark" ? "☀️ 라이트" : "🌙 다크"}</button>\n        </div>\n    </div>\n\n    \x3c!-- Backup/Restore --\x3e\n    <div class="rt-sec">\n        <div class="rt-sec-title">💾 백업/복원</div>\n        <div class="rt-row">\n            <button class="rt-btn rt-bs rt-bsm" id="rt-btn-export">📤 내보내기</button>\n            <button class="rt-btn rt-bs rt-bsm" id="rt-btn-export-masked">📤 내보내기 (키 마스킹)</button>\n            <button class="rt-btn rt-bs rt-bsm" id="rt-btn-import">📥 가져오기</button>\n        </div>\n        <div id="rt-backup-status" class="rt-status" style="display:none;margin-top:6px"></div>\n    </div>\n\n    <div style="text-align:center;margin-top:8px;font-size:11px;color:var(--rt-text2)">\n        RisuTrans v3.4.3 | API 3.0\n    </div>\n    `;
       bindSettingsEvents();
     }
     function bindSettingsEvents() {
@@ -5000,7 +4964,7 @@ The Translation section must contain the full {{slot::lang}} translation of the 
           if (inputTranslateMode > 0) {
             inputTranslateQuickEnabled = true;
             store.setItem(INPUT_TRANSLATE_QUICK_KEY, "true");
-            const ok = registerInputTranslateHandler();
+            const ok = await registerInputTranslateHandler();
             if (!ok) {
               alert(
                 "⚠️ addRisuScriptHandler를 사용할 수 없습니다.\n이 RisuAI 버전에서는 입력 자동 번역이 지원되지 않을 수 있습니다.",
@@ -5009,6 +4973,7 @@ The Translation section must contain the full {{slot::lang}} translation of the 
               store.setItem(INPUT_TRANSLATE_MODE_KEY, "0");
             }
           }
+          if (inputTranslateMode === 0) _cancelInputOperation();
           await syncInputTranslateButton();
           renderSettingsView();
         };
@@ -5373,7 +5338,8 @@ The Translation section must contain the full {{slot::lang}} translation of the 
       document.getElementById("rt-input").onkeydown = (e) => {
         if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
           e.preventDefault();
-          doTranslate();
+          if (_activeInputOperation) _workbenchReRun(_workbenchMethod);
+          else doTranslate();
         }
       };
       const mainChunk = document.getElementById("rt-chunk-toggle");
@@ -5391,23 +5357,7 @@ The Translation section must contain the full {{slot::lang}} translation of the 
       document.getElementById("rt-btn-desc-tl").onclick = doTranslateDesc;
       document.getElementById("rt-btn-desc-refresh").onclick = () => renderDescView();
       document.getElementById("rt-btn-desc-back").onclick = () => switchToView("desc");
-      document.getElementById("rt-btn-send").onclick = () => {
-        const output = document.getElementById("rt-output");
-        const result = output ? output.value.trim() : "";
-        _hideInputSendCancel();
-        hideWindow();
-        if (_pendingInputPreview) {
-          const r = _pendingInputPreview;
-          _pendingInputPreview = null;
-          r(result || "");
-        }
-      };
-      document.getElementById("rt-btn-cancel-input").onclick = () => {
-        _inputTranslateCancelled = true;
-        _pendingInputPreview = null;
-        _hideInputSendCancel();
-        hideWindow();
-      };
+      _wireWorkbenchButtons();
     }
     async function init() {
       loadLorebookCache();
@@ -5432,25 +5382,22 @@ The Translation section must contain the full {{slot::lang}} translation of the 
       _inputTranslateButtonRepairTimer = setInterval(repairInputTranslateDomButton, INPUT_TRANSLATE_BUTTON_REPAIR_MS);
       try {
         await Risuai.onUnload(async () => {
+          _cancelInputOperation();
+          await unregisterInputTranslateHandler();
+          await _removeWidget();
           if (_inputTranslateButtonRepairTimer) clearInterval(_inputTranslateButtonRepairTimer);
           _inputTranslateButtonRepairTimer = null;
           await removeInputTranslateDomButton();
         });
       } catch (e) {}
-      try {
-        Risuai.addRisuScriptHandler("input", (content) => _inputTranslateCore(content));
-        _inputHandlerRegistered = true;
-        console.log("RisuTrans: Input handler registered (always-on, mode-checked) ✅");
-      } catch (e) {
-        console.log("RisuTrans: Failed to register input handler:", e.message);
-      }
+      await registerInputTranslateHandler();
       const wasVisible = localStore.getItem(VISIBLE_KEY);
       if (wasVisible === "true") {
         setTimeout(() => showWindow(), 300);
       }
-      console.log("✅ RisuTrans v3.4.2 initialized (API 3.0)");
+      console.log("✅ RisuTrans v3.4.3 initialized (API 3.0)");
     }
-    init();
+    await init();
   } catch (e) {
     console.error("RisuTrans fatal error:", e);
   }
