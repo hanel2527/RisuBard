@@ -1,5 +1,5 @@
 import {
-    DEFAULT_SETTINGS, validateSettings, createSession, executeQuery, sessionSummary, markerFor, requestMarkers,
+    DEFAULT_SETTINGS, validateSettings, createSession, executeQuery, sessionSummary, markerFor, requestMarkers, BardWikiError,
 } from './core.js';
 import { createProviderBridge, TOOL_DEFINITION } from './pm-ipc.js';
 import { registerSettings } from './settings.js';
@@ -66,8 +66,18 @@ export async function startGrepBardWiki(api, dependencies = {}) {
     const capture = async (messages, type) => {
         if (disposed || !settings.enabled || type !== 'model' || !Array.isArray(messages)) return messages;
         prune();
-        const existing = requestMarkers(messages);
-        if (existing.length) return messages;
+        const original = messages;
+        // A model may quote an old request marker in its reply. Only our standalone
+        // system catalogue is replaceable; historical quotations never bind a request.
+        const cleaned = messages.filter(message => {
+            if (message.role !== 'system') return true;
+            const [turn] = requestMarkers([message]);
+            if (!turn) return true;
+            const marker = markerFor(turn);
+            return message.content !== marker
+                && !message.content.startsWith(`${marker}\n[grep-bardwiki: read-only memory lookup]\n`);
+        });
+        if (cleaned.length !== messages.length) messages = cleaned;
         const memos = messages.map(message => message.memo).filter(memo => typeof memo === 'string' && memo
             && !['supaMemory', 'hypaMemory'].includes(memo) && !memo.startsWith('NewChat'));
         // Auxiliary requests have no stored-message provenance. Never attach the selected chat to them.
@@ -131,59 +141,45 @@ export async function startGrepBardWiki(api, dependencies = {}) {
                 session = await pending;
             }
             if (!session || disposed) return messages;
-            return [{ role: 'system', content: markerFor(session.turn) }, ...messages];
+            session.status = 'active';
+            if (original.length === messages.length + 1 && original[0].role === 'system'
+                && original[0].content === session.catalog) return original;
+            record('catalogue-injected', { turn: session.turn, ...sessionSummary(session) });
+            return [{ role: 'system', content: session.catalog }, ...messages];
         } catch (error) {
             // Native chat continues unchanged; no wiki or turn code is exposed on an unverified scope.
             record('capture-failed', { message: error instanceof Error ? error.message : String(error) }, 'error');
             return messages;
         }
     };
-    const preHook = async (messages, { signal, source } = {}) => {
-        if (disposed || signal?.aborted || source !== 'risuai') return messages;
-        prune();
-        const markers = requestMarkers(messages);
-        if (markers.length !== 1) {
-            record('hook-without-verified-request', { count: markers.length }, 'warn');
-            return messages;
-        }
-        const session = active.get(markers[0]);
-        if (!session) {
-            record('hook-expired-request', {}, 'warn');
-            return messages.map(message => ({ ...message, content: message.content.replace(markerFor(markers[0]), '') }))
-                .filter(message => message.content || message.images?.length || message.toolCalls?.length);
-        }
-        session.status = 'active';
-        const marker = markerFor(session.turn);
-        let inserted = false;
-        const result = messages.map(message => {
-            if (!message.content.includes(marker)) return message;
-            if (message.content.includes('[grep-bardwiki: read-only memory lookup]')) { inserted = true; return message; }
-            const content = message.content.replaceAll(marker, inserted ? '' : session.catalog);
-            inserted = true;
-            return { ...message, content };
-        });
-        record('catalogue-injected', { turn: session.turn, ...sessionSummary(session) });
-        return result;
-    };
     const onTool = async (args, { callId, signal } = {}) => {
         prune();
         const session = active.get(args?.turn);
         if (disposed || !session || signal?.aborted) {
             record('tool-unknown-or-expired-turn', {}, 'warn');
-            return '';
+            throw new BardWikiError(signal?.aborted ? 'CANCELLED' : 'REQUEST_UNAVAILABLE',
+                'BardWiki request is unavailable or expired. Do not guess a turn code or use another chat. Start a new request with a fresh BardWiki catalogue.');
         }
         const before = session.calls;
-        const text = executeQuery(session, args, tokenizer.count, { callId, signal });
-        record(session.calls === before ? 'tool-denied-or-replayed' : 'tool-result', {
-            turn: session.turn, query: typeof args?.query === 'string' ? args.query.slice(0, 256) : '',
-            ...sessionSummary(session),
-            result: text ? JSON.parse(text).documents.map(document => ({ number: document.id, title: document.title, partial: !!document.partial })) : [],
-            skipped: text ? JSON.parse(text).skipped : [],
-        }, text ? 'info' : 'warn');
-        return text;
+        try {
+            const text = executeQuery(session, args, tokenizer.count, { callId, signal });
+            const result = JSON.parse(text);
+            record(session.calls === before ? 'tool-replayed' : 'tool-result', {
+                turn: session.turn, query: typeof args?.query === 'string' ? args.query.slice(0, 256) : '',
+                ...sessionSummary(session),
+                result: [...result.documents, ...(result.catalogue ?? [])].map(document =>
+                    ({ number: document.id, title: document.title, partial: !!document.partial })),
+                skipped: result.skipped,
+            });
+            return text;
+        } catch (error) {
+            record('tool-rejected', { turn: session.turn, ...sessionSummary(session),
+                reason: error instanceof BardWikiError ? error.code : 'INTERNAL_ERROR' }, 'warn');
+            throw error;
+        }
     };
     const bridge = (dependencies.createBridge ?? createProviderBridge)(api, {
-        preHook, onTool, onStatus: status => { connection = status; publish(); },
+        onTool, onStatus: status => { connection = status; publish(); },
     });
     const controller = {
         getSnapshot,
@@ -196,7 +192,7 @@ export async function startGrepBardWiki(api, dependencies = {}) {
         },
         reconnect: () => bridge.reconnect(),
         clearLogs() { events.length = 0; history.length = 0; publish(); },
-        exportDebug: () => JSON.stringify({ plugin: 'grep-bardwiki', version: '1.0.0', tokenizer: 'cl100k_base', ...getSnapshot() }, null, 2),
+        exportDebug: () => JSON.stringify({ plugin: 'grep-bardwiki', version: '1.1.0', tokenizer: 'cl100k_base', ...getSnapshot() }, null, 2),
     };
     let ui;
     try { ui = await (dependencies.registerSettings ?? registerSettings)(api, controller); }

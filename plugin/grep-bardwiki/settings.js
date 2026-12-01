@@ -206,7 +206,7 @@ export async function registerSettings(api, controller) {
     const connection = element('p');
     connection.id = 'gbw-connection';
     connection.setAttribute('role', 'status');
-    element('p', '연결됨은 훅과 도구의 등록 상태입니다. Provider Manager의 전역·모델별 사용 토글이 켜졌다는 뜻은 아닙니다.').className = 'gbw-help';
+    element('p', '연결됨은 도구의 등록 상태입니다. Provider Manager의 전역·모델별 도구 사용 토글이 켜졌다는 뜻은 아닙니다.').className = 'gbw-help';
     const connectionActions = element('div');
     connectionActions.className = 'gbw-actions';
     const reconnect = button('다시 연결', connectionActions, async () => {
@@ -224,14 +224,13 @@ export async function registerSettings(api, controller) {
     const setup = element('ol', undefined, help);
     for (const text of [
         'Provider Manager 1.21.0(API v3)을 사용하고 IPC 허용 목록에 grep-bardwiki를 추가하세요. 이 플러그인은 provider-manager와의 IPC 및 네이티브 beforeRequest 치환 권한이 필요합니다.',
-        'Provider Manager → Pre Hooks에서 context (grep-bardwiki context)를 켜세요.',
-        '사용할 모델의 훅 모드를 global 또는 custom으로 설정하고 RisuAI 요청에 context 훅이 적용되도록 선택하세요.',
+        '문서 목록과 turn 코드는 beforeRequest에서 자동 주입합니다. 별도의 PM Pre Hook 설정은 필요하지 않습니다.',
         'Provider Manager → Tools에서 BardWiki를 켜고, 사용할 모델의 도구 모드도 global 또는 custom으로 설정하여 BardWiki를 포함하세요.',
         '설정 후 다시 연결을 누르고 새 요청을 보내세요. 허용 목록 변경으로 재가져오기가 필요하면 먼저 플러그인을 다시 불러오세요.',
     ]) element('li', text, setup);
-    element('p', '도구 입력은 turn과 query 두 문자열뿐입니다. turn은 요청에 제공된 코드를 그대로 복사하고 query에는 제목·별칭·검색어·목록 번호를 넣습니다. turn으로 요청을 묶어 대화 전환이나 동시 요청에서 다른 대화의 위키가 섞이지 않게 합니다.', help);
+    element('p', '필수 입력은 turn과 query입니다. turn은 요청 카탈로그의 코드를 그대로 복사하고 query에는 제목·별칭·검색어·#목록번호를 넣습니다. query="*"는 본문 없이 문서 목록을 반환하며 nextOffset이 있으면 offset으로 전달해 다음 목록을 조회합니다. turn은 대화 전환이나 동시 요청에서 다른 대화의 위키가 섞이지 않도록 요청을 식별합니다.', help);
     element('h2', '요청 예산·중복 제외');
-    element('p', '각 요청은 시작 시 설정과 위키를 고정합니다. 기존 프롬프트에 있는 문서와 같은 요청에서 이미 반환한 문서는 중복 제외합니다. 목록이 잘려도 검색은 고정된 전체 위키를 대상으로 합니다.').className = 'gbw-help';
+    element('p', '각 요청은 시작 시 설정과 위키를 고정합니다. 기존 프롬프트에 있는 문서와 같은 요청에서 이미 반환한 본문은 중복 제외합니다. 카탈로그가 잘려도 전체 대상 문서를 검색하거나 "*"로 목록을 탐색할 수 있습니다. 목록 조회도 호출·토큰 예산을 사용합니다.').className = 'gbw-help';
     const requestStatus = element('p');
     requestStatus.id = 'gbw-request-status';
     const scroll = element('div');

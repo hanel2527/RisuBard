@@ -1,17 +1,18 @@
-export const PRE_HOOK_ID = 'context';
+import { BardWikiError } from './core.js';
 export const TOOL_DEFINITION = {
     id: 'bardwiki',
     name: 'BardWiki',
-    description: 'Read-only retrieval of BardWiki documents from this request’s verified chat snapshot.',
+    description: 'Read-only search of persisted BardWiki documents, including documents absent from the current model context.',
     functions: [{
         id: 'grep',
         name: 'grep_bardwiki',
-        description: 'Find BardWiki documents by title, alias, search words, or catalogue numbers. Copy the turn code from the catalogue.',
+        description: 'Search persisted wiki documents, including ones absent from context. Copy turn from the injected grep-bardwiki catalogue, never from an arbitrary request ID. Prefer listed catalogue numbers ("#3" or "#3 #7") or exact original titles; matching is literal, not translation or transliteration. query="*" lists available title/alias metadata only; use optional offset and returned nextOffset to page.',
         inputSchema: {
             type: 'object',
             properties: {
-                turn: { type: 'string', description: 'Copy the turn code from the grep-bardwiki catalogue.' },
-                query: { type: 'string', description: 'Document title, alias, search words, or catalogue numbers.' },
+                turn: { type: 'string', description: 'Exact turn code copied from the injected grep-bardwiki catalogue, not a request ID.' },
+                query: { type: 'string', description: 'Exact original title, literal alias/keywords, or preferably catalogue numbers such as "#3" or "#3 #7". No translation/transliteration matching. "*" lists available document title/alias metadata, not document bodies.' },
+                offset: { type: 'integer', minimum: 0, description: 'Optional metadata-list offset, allowed only when query is "*". Start at 0 (default); copy nextOffset from the previous page.' },
             },
             required: ['turn', 'query'],
             additionalProperties: false,
@@ -28,22 +29,9 @@ const REGISTER_TIMEOUT = 10000;
 const CACHE_TTL = 300000;
 const CACHE_LIMIT = 128;
 const ACTIVE_LIMIT = 32;
-const ROLES = new Set(['system', 'user', 'assistant', 'tool']);
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = value => typeof value === 'string' && value.length > 0;
 const failure = (code, message, retryable = false) => ({ code, message, retryable });
-
-function validMessages(messages) {
-    return Array.isArray(messages) && messages.length > 0 && messages.every(message =>
-        object(message) && ROLES.has(message.role) && typeof message.content === 'string' &&
-        (message.toolCalls === undefined || (Array.isArray(message.toolCalls) && message.toolCalls.every(call =>
-            object(call) && ['id', 'name', 'arguments'].every(key => typeof call[key] === 'string')))) &&
-        (message.images === undefined || (Array.isArray(message.images) && message.images.every(image =>
-            object(image) && typeof image.mediaType === 'string' && typeof image.data === 'string'))) &&
-        (message.toolCallId === undefined || typeof message.toolCallId === 'string') &&
-        (message.toolName === undefined || typeof message.toolName === 'string') &&
-        (message.isError === undefined || typeof message.isError === 'boolean'));
-}
 
 // Object key order is not part of a call's identity. PM's per-delivery meta is not either.
 function canonical(value) {
@@ -52,7 +40,7 @@ function canonical(value) {
     return JSON.stringify(value);
 }
 
-export function createProviderBridge(api, { preHook, onTool, onStatus } = {}) {
+export function createProviderBridge(api, { onTool, onStatus } = {}) {
     const instanceId = globalThis.crypto?.randomUUID?.() ?? `bw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     const pending = new Map();
     const calls = new Map();
@@ -166,9 +154,7 @@ export function createProviderBridge(api, { preHook, onTool, onStatus } = {}) {
             return;
         }
         const result = message.result;
-        const valid = object(result) && result.ok === true && (protocol !== 'hook-ipc' ||
-            (Array.isArray(result.registered) && result.registered.includes(PRE_HOOK_ID) &&
-                (result.errors === undefined || (Array.isArray(result.errors) && result.errors.length === 0))));
+        const valid = object(result) && result.ok === true;
         if (!valid) {
             entry.reject(new Error(`Provider Manager rejected or returned malformed ${entry.method} registration.`));
             return;
@@ -187,14 +173,14 @@ export function createProviderBridge(api, { preHook, onTool, onStatus } = {}) {
             respond(protocol, request, { error: failure('SCHEMA_VALIDATION_FAILED', 'A callId is required.') });
             return;
         }
-        const isHook = protocol === 'hook-ipc';
-        if (isHook ? params.hookId !== PRE_HOOK_ID : params.toolId !== TOOL_DEFINITION.id || params.functionId !== 'grep') {
-            respond(protocol, request, { error: failure(isHook ? 'HOOK_NOT_FOUND' : 'TOOL_NOT_FOUND', 'Unknown BardWiki handler.') });
+        if (params.toolId !== TOOL_DEFINITION.id || params.functionId !== 'grep') {
+            respond(protocol, request, { error: failure('TOOL_NOT_FOUND', 'Unknown BardWiki handler.') });
             return;
         }
         const args = params.arguments;
-        if (isHook ? !validMessages(params.messages) || typeof params.modelId !== 'string' || !['risuai', 'ipc'].includes(params.source) :
-            !object(args) || typeof args.turn !== 'string' || typeof args.query !== 'string' || Object.keys(args).some(key => key !== 'turn' && key !== 'query')) {
+        if (!object(args) || typeof args.turn !== 'string' || typeof args.query !== 'string' ||
+            Object.keys(args).some(key => !['turn', 'query', 'offset'].includes(key)) ||
+            (Object.hasOwn(args, 'offset') && (args.query !== '*' || !Number.isInteger(args.offset) || args.offset < 0))) {
             respond(protocol, request, { error: failure('SCHEMA_VALIDATION_FAILED', 'Invalid BardWiki call parameters.') });
             return;
         }
@@ -202,7 +188,7 @@ export function createProviderBridge(api, { preHook, onTool, onStatus } = {}) {
         const key = callKey(protocol, request, params.callId);
         let identity;
         try {
-            identity = canonical(isHook ? [params.hookId, params.messages, params.modelId, params.source] : [params.toolId, params.functionId, args]);
+            identity = canonical([params.toolId, params.functionId, args]);
         } catch {
             respond(protocol, request, { error: failure('SCHEMA_VALIDATION_FAILED', 'Call parameters must be JSON data.') });
             return;
@@ -238,19 +224,19 @@ export function createProviderBridge(api, { preHook, onTool, onStatus } = {}) {
         void Promise.resolve().then(() => {
             if (entry.outcome) return;
             const context = { callId: params.callId, signal: controller.signal };
-            if (isHook) return preHook(params.messages, { ...context, modelId: params.modelId, source: params.source });
             return onTool(args, context);
         }).then(value => {
             if (entry.outcome) return;
-            if (isHook ? !validMessages(value) : typeof value !== 'string') {
+            if (typeof value !== 'string' || value.length === 0) {
                 finish(entry, { error: failure('SCHEMA_VALIDATION_FAILED', 'BardWiki returned an invalid response.') });
-            } else finish(entry, { result: isHook ? { messages: value } : { callId: params.callId, data: value } });
-        }, () => finish(entry, { error: failure('INTERNAL_ERROR', 'The BardWiki handler failed.') }));
+            } else finish(entry, { result: { callId: params.callId, data: value } });
+        }, error => finish(entry, { error: error instanceof BardWikiError
+            ? failure(error.code, error.message)
+            : failure('INTERNAL_ERROR', 'The BardWiki handler failed.') }));
     }
 
     function handleRequest(protocol, request) {
-        const prefix = protocol === 'hook-ipc' ? 'hooks' : 'tools';
-        if (request.method === `${prefix}/cancel`) {
+        if (request.method === 'tools/cancel') {
             if (!text(request.params?.callId)) {
                 respond(protocol, request, { error: failure('SCHEMA_VALIDATION_FAILED', 'A callId is required.') });
                 return;
@@ -261,10 +247,10 @@ export function createProviderBridge(api, { preHook, onTool, onStatus } = {}) {
             if (entry && !entry.outcome) finish(entry, { error: failure('CANCELLED', 'The call was cancelled.') });
             prune();
             respond(protocol, request, { result: { ok: true } });
-        } else if (protocol === 'tool-ipc' && request.method === 'tools/challenge') {
+        } else if (request.method === 'tools/challenge') {
             if (typeof request.params?.nonce === 'string') respond(protocol, request, { result: { nonce: request.params.nonce } });
             else respond(protocol, request, { error: failure('SCHEMA_VALIDATION_FAILED', 'A challenge nonce is required.') });
-        } else if (request.method === `${prefix}/call`) handleCall(protocol, request);
+        } else if (request.method === 'tools/call') handleCall(protocol, request);
         else respond(protocol, request, { error: failure('METHOD_NOT_FOUND', 'Unsupported BardWiki IPC method.') });
     }
 
@@ -288,8 +274,8 @@ export function createProviderBridge(api, { preHook, onTool, onStatus } = {}) {
         if (typeof api.addPluginChannelListener !== 'function' || typeof api.postPluginChannelMessage !== 'function') {
             throw new Error('Plugin channel IPC is unavailable.');
         }
-        await Promise.all(['hook-ipc', 'tool-ipc'].flatMap(protocol => ['request', 'response', 'event'].map(kind =>
-            api.addPluginChannelListener(`${protocol}.v1/${kind}`, (message, verified) => receive(protocol, kind, message, verified)))));
+        await Promise.all(['request', 'response', 'event'].map(kind =>
+            api.addPluginChannelListener(`tool-ipc.v1/${kind}`, (message, verified) => receive('tool-ipc', kind, message, verified))));
         if (typeof api.onUnload === 'function') await api.onUnload(dispose);
     });
 
@@ -302,12 +288,9 @@ export function createProviderBridge(api, { preHook, onTool, onStatus } = {}) {
             try {
                 await listening;
                 if (disposed) return false;
-                await Promise.all([
-                    register('hook-ipc', 'hooks/register', { hooks: [{ id: PRE_HOOK_ID, name: 'grep-bardwiki context', type: 'pre', timeoutMs: CALL_TIMEOUT }] }),
-                    register('tool-ipc', 'tools/register', TOOL_DEFINITION),
-                ]);
+                await register('tool-ipc', 'tools/register', TOOL_DEFINITION);
                 if (disposed) return false;
-                status('connected', 'BardWiki registered. Enable the hook and tool in Provider Manager model settings.');
+                status('connected', 'BardWiki registered. Enable the tool in Provider Manager model settings; no PM hook is required.');
                 return true;
             } catch (error) {
                 for (const entry of pending.values()) {
@@ -319,7 +302,7 @@ export function createProviderBridge(api, { preHook, onTool, onStatus } = {}) {
                 return false;
             } finally {
                 connecting = undefined;
-                // PM v1.19.0 has no startup broadcast; refresh registration also discovers restarts.
+                // PM v1.21.0 has no startup broadcast; refresh registration also discovers restarts.
                 if (!disposed) refreshTimer = setTimeout(() => { void reconnect(); }, lastStatus?.state === 'connected' ? 30000 : 5000);
             }
         })();
@@ -339,7 +322,6 @@ export function createProviderBridge(api, { preHook, onTool, onStatus } = {}) {
         calls.clear();
         cancelled.clear();
         await Promise.allSettled([
-            post('hook-ipc', 'event', envelope('hook-ipc', 'event', 'hooks/unregister', { hookId: PRE_HOOK_ID })),
             post('tool-ipc', 'event', envelope('tool-ipc', 'event', 'tools/unregister', { toolId: TOOL_DEFINITION.id })),
         ]);
         status('disposed', 'BardWiki bridge disposed.');

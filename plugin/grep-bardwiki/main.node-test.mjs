@@ -2,7 +2,7 @@ import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { get_encoding } from '@dqbd/tiktoken';
 import { startGrepBardWiki } from './main.js';
-import { requestMarkers } from './core.js';
+import { markerFor, requestMarkers } from './core.js';
 
 const encoder = get_encoding('cl100k_base');
 after(() => encoder.free());
@@ -61,14 +61,13 @@ async function fixture(t, overrides = {}) {
     state.prepare = async (messages = state.messages()) => {
         const captured = await state.capture(messages, 'model');
         const turn = requestMarkers(captured)[0];
-        const prompt = await state.hooks.preHook(captured, { source: 'risuai', callId: `hook-${turn}` });
-        return { turn, prompt, captured };
+        return { turn, prompt: captured, captured };
     };
     state.call = (turn, query, callId = `call-${++sequence}`) => state.hooks.onTool({ turn, query }, { callId });
     return state;
 }
 
-test('captures matching message provenance, injects catalogue and returns only the bound wiki', async t => {
+test('native request supplies out-of-context titles and usable lookup without a PM pre-hook', async t => {
     const f = await fixture(t);
     const prepared = await f.prepare();
     assert.ok(prepared.prompt[0].content.includes('Alice'));
@@ -78,6 +77,35 @@ test('captures matching message provenance, injects catalogue and returns only t
     const report = JSON.parse(f.controller.exportDebug());
     assert.equal(report.sessions[0].documents, 1);
     assert.ok(!JSON.stringify(report).includes('Alice evidence number 1.'));
+});
+
+test('quoted historical request markers do not suppress a fresh catalogue or authorize an old turn', async t => {
+    const f = await fixture(t);
+    const history = [
+        { role: 'system', content: `Stored memory quotes ${markerFor('historical-system')}.` },
+        { role: 'assistant', content: `I used ${markerFor('historical-reply')} before.` },
+        { role: 'user', content: `Why did ${markerFor('historical-input')} return nothing?` },
+    ];
+    const prepared = await f.prepare([...history, ...f.messages()]);
+    assert.equal(requestMarkers([prepared.prompt[0]])[0], prepared.turn);
+    assert.notEqual(prepared.turn, 'historical-reply');
+    assert.deepEqual(prepared.prompt.slice(1, 4), history);
+    assert.equal(JSON.parse(await f.call(prepared.turn, '#1')).documents[0].content, 'Alice evidence number 1.');
+    await assert.rejects(f.call('historical-reply', '#1'), { code: 'REQUEST_UNAVAILABLE' });
+});
+
+test('an obsolete injected catalogue is replaced after completion without duplicating metadata', async t => {
+    const f = await fixture(t);
+    const previous = await f.prepare();
+    await f.output({ chat: f.chats[0] });
+    const next = await f.prepare(previous.prompt);
+    assert.notEqual(next.turn, previous.turn);
+    assert.equal(next.prompt.length, previous.prompt.length);
+    assert.deepEqual(requestMarkers(next.prompt), [next.turn]);
+    assert.equal(JSON.parse(await f.call(next.turn, '#1')).documents[0].content, 'Alice evidence number 1.');
+    const legacy = await f.prepare([{ role: 'system', content: markerFor('obsolete-marker-only') }, ...f.messages()]);
+    assert.equal(legacy.turn, next.turn);
+    assert.deepEqual(requestMarkers(legacy.prompt), [next.turn]);
 });
 
 test('tab switches and concurrent chats use independent immutable snapshots and quotas', async t => {
@@ -131,7 +159,7 @@ test('retry/fallback and duplicate captures share quotas; committed output permi
     const markedAgain = await f.capture(a.captured, 'model');
     assert.equal(markedAgain, a.captured);
     await f.output({ chat: f.chats[0] });
-    assert.equal(await f.call(a.turn, '#2'), '');
+    await assert.rejects(f.call(a.turn, '#2'), { code: 'REQUEST_UNAVAILABLE' });
     const next = await f.prepare(original);
     assert.notEqual(next.turn, a.turn);
     assert.equal(JSON.parse(await f.call(next.turn, '#1')).documents.length, 1);
@@ -147,7 +175,7 @@ test('settings persist and apply to next request, not an in-flight request', asy
     const result = JSON.parse(await f.call(changed.turn, '#1 #2'));
     assert.equal(result.documents.length, 1);
     assert.equal(result.stop, true);
-    assert.equal(await f.call(changed.turn, '#3'), '');
+    await assert.rejects(f.call(changed.turn, '#3'), /limit|exhaust/i);
     assert.equal([...f.data.values()][0].maxTokens, 4000);
     await assert.rejects(f.controller.saveSettings({ maxCalls: -1 }), /maxCalls/);
     assert.equal(f.controller.getSnapshot().settings.maxCalls, 1);
@@ -170,16 +198,14 @@ test('failed wiki reads leave the ordinary prompt intact and report the failure'
     assert.ok(f.controller.getSnapshot().events.some(event => event.event === 'capture-failed'));
 });
 
-test('expiry, missing PM hook and foreign turn codes cannot read a snapshot', async t => {
+test('lookup is active without a PM hook, but foreign and expired turns cannot read a snapshot', async t => {
     const f = await fixture(t);
     const marked = await f.capture(f.messages(), 'model');
     const turn = requestMarkers(marked)[0];
-    assert.equal(await f.call(turn, '#1'), '');
-    assert.equal(await f.call('foreign', '#1'), '');
+    assert.equal(JSON.parse(await f.call(turn, '#1')).documents[0].content, 'Alice evidence number 1.');
+    await assert.rejects(f.call('foreign', '#1'), { code: 'REQUEST_UNAVAILABLE' });
     f.clock += 16 * 60_000;
-    const processed = await f.hooks.preHook(marked, { source: 'risuai' });
-    assert.equal(requestMarkers(processed).length, 0);
-    assert.equal(await f.call(turn, '#1'), '');
+    await assert.rejects(f.call(turn, '#2'), { code: 'REQUEST_UNAVAILABLE' });
 });
 
 test('permission denial remains diagnosable and unloading removes hooks and tokenizer', async t => {
@@ -191,5 +217,5 @@ test('permission denial remains diagnosable and unloading removes hooks and toke
     await f.plugin.dispose();
     assert.deepEqual(f.removals, ['replacer', 'output']);
     assert.ok(f.bridgeDisposed && f.uiDisposed && f.tokenizerDisposed);
-    assert.equal(await f.call('turn-1', '#1'), '');
+    await assert.rejects(f.call('turn-1', '#1'), { code: 'REQUEST_UNAVAILABLE' });
 });

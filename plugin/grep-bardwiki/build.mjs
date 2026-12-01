@@ -27,7 +27,7 @@ await build({
         rollupOptions: { output: { banner: [
             '//@name grep-bardwiki',
             '//@display-name grep-bardwiki',
-            '//@version 1.0.0',
+            '//@version 1.1.0',
             '//@api 3.0',
             '//@allowed-ipc provider-manager',
             '// Read-only BardWiki lookup for Yumi Provider Manager. Settings: grep-bardwiki.',

@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createProviderBridge, PRE_HOOK_ID, TOOL_DEFINITION } from './pm-ipc.js';
+import { createProviderBridge, TOOL_DEFINITION } from './pm-ipc.js';
+import { BardWikiError } from './core.js';
+import { readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { parse } from 'acorn';
 
 const flush = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); };
 const deferred = () => {
@@ -8,13 +12,12 @@ const deferred = () => {
     const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
     return { promise, resolve, reject };
 };
-const messages = [{ role: 'user', content: 'Read the catalogue.', memo: 'stored-message-id' }];
 
-function harness(t, { autoRegister = true, preHook = async value => value, onTool = async () => '{"ok":true}', onStatus } = {}) {
+function harness(t, { autoRegister = true, onTool = async () => '{"ok":true}', onStatus } = {}) {
     const listeners = new Map();
     const sent = [];
     const statuses = [];
-    const instances = { 'hook-ipc': 'pm-hooks-1', 'tool-ipc': 'pm-tools-1' };
+    const instances = { 'tool-ipc': 'pm-tools-1' };
     let sequence = 0;
     let unload;
     function deliver(message, kind = message.type === 'response' || message.type === 'error' ? 'response' : 'request', verified) {
@@ -25,7 +28,7 @@ function harness(t, { autoRegister = true, preHook = async value => value, onToo
         return {
             protocol: request.protocol, version: 1, id: request.id, type: 'response', method: request.method,
             sender: { pluginName: 'provider-manager', instanceId: instances[request.protocol] },
-            result: request.protocol === 'hook-ipc' ? { ok: true, registered: ['context'] } : { ok: true },
+            result: { ok: true },
             meta: { traceId: request.meta.traceId, createdAt: Date.now() },
             ...overrides,
         };
@@ -46,7 +49,7 @@ function harness(t, { autoRegister = true, preHook = async value => value, onToo
         },
     };
     const bridge = createProviderBridge(api, {
-        preHook, onTool,
+        onTool,
         onStatus(value) { statuses.push(value); onStatus?.(value); },
     });
     t.after(() => bridge.dispose());
@@ -61,54 +64,48 @@ function harness(t, { autoRegister = true, preHook = async value => value, onToo
     function tool(callId = 'tool-call-1', args = { turn: 'turn-code', query: 'Orchard' }, overrides) {
         return request('tool-ipc', 'tools/call', {
             callId, toolId: 'bardwiki', functionId: 'grep', arguments: args,
-            meta: { requestId: callId, traceId: 'tool-trace', providerManagerVersion: '1.19.0', startedAt: Date.now(), locale: 'ko-KR', timezone: 'Asia/Seoul' },
+            meta: { requestId: callId, traceId: 'tool-trace', providerManagerVersion: '1.21.0', startedAt: Date.now(), locale: 'ko-KR', timezone: 'Asia/Seoul' },
         }, overrides);
-    }
-    function hook(callId = 'hook-call-1', overrides) {
-        return request('hook-ipc', 'hooks/call', { callId, hookId: 'context', messages, modelId: 'model-1', source: 'risuai' }, overrides);
     }
     const responses = request => sent.filter(item => item.message.id === request.id && item.channel.endsWith('/response')).map(item => item.message);
     const registrations = () => sent.filter(item => item.message.type === 'request' && item.message.method.endsWith('/register')).map(item => item.message);
-    return { api, bridge, deliver, request, tool, hook, responses, registrations, registrationReply, sent, statuses, instances, unload: () => unload() };
+    return { api, bridge, deliver, request, tool, responses, registrations, registrationReply, sent, statuses, instances, listeners, unload: () => unload() };
 }
 
-test('registers PM Hook/Tools IPC v1 schemas, without claiming model toggles are enabled', async t => {
+test('registers only PM Tools IPC v1, without depending on PM hooks or claiming model toggles are enabled', async t => {
     const host = harness(t);
     assert.equal(await host.bridge.ready, true);
-    assert.equal(PRE_HOOK_ID, 'context');
     assert.equal(TOOL_DEFINITION.id, 'bardwiki');
     assert.equal(TOOL_DEFINITION.functions[0].name, 'grep_bardwiki');
     assert.deepEqual(TOOL_DEFINITION.functions[0].inputSchema.required, ['turn', 'query']);
     assert.equal(TOOL_DEFINITION.functions[0].inputSchema.additionalProperties, false);
-    const [hook, tool] = host.registrations();
-    assert.deepEqual(hook.params, { hooks: [{ id: 'context', name: 'grep-bardwiki context', type: 'pre', timeoutMs: 30000 }] });
-    assert.deepEqual(tool.params, TOOL_DEFINITION);
+    assert.deepEqual(TOOL_DEFINITION.functions[0].inputSchema.properties.offset, {
+        type: 'integer', minimum: 0,
+        description: 'Optional metadata-list offset, allowed only when query is "*". Start at 0 (default); copy nextOffset from the previous page.',
+    });
+    assert.deepEqual(host.registrations().map(request => request.params), [TOOL_DEFINITION]);
+    assert.deepEqual([...host.listeners.keys()], ['tool-ipc.v1/request', 'tool-ipc.v1/response', 'tool-ipc.v1/event']);
+    assert.equal(host.sent.some(item => item.message.protocol !== 'tool-ipc'), false);
     assert.equal(host.statuses.at(-1).state, 'connected');
-    assert.match(host.statuses.at(-1).message, /Enable the hook and tool/);
+    assert.match(host.statuses.at(-1).message, /Enable the tool.*no PM hook is required/);
 });
 
-test('echoes real challenge nonce, transforms prehook messages, and wraps the tool call ID rather than envelope ID', async t => {
+test('echoes real challenge nonce and wraps the tool call ID rather than envelope ID', async t => {
     const contexts = [];
     const host = harness(t, {
-        preHook: async (value, context) => { contexts.push(context); return [...value, { role: 'system', content: 'Catalogue' }]; },
         onTool: async (args, context) => { contexts.push(context); return JSON.stringify({ query: args.query }); },
     });
     await host.bridge.ready;
     const challenge = host.request('tool-ipc', 'tools/challenge', { nonce: 'pm-random-nonce' });
-    const hook = host.hook();
     const tool = host.tool();
     host.deliver(challenge);
-    host.deliver(hook);
     host.deliver(tool);
     await flush();
     assert.deepEqual(host.responses(challenge)[0].result, { nonce: 'pm-random-nonce' });
-    assert.deepEqual(host.responses(hook)[0].result, { messages: [...messages, { role: 'system', content: 'Catalogue' }] });
     assert.deepEqual(host.responses(tool)[0].result, { callId: 'tool-call-1', data: '{"query":"Orchard"}' });
     assert.equal(host.responses(tool)[0].meta.traceId, tool.meta.traceId);
-    assert.equal(contexts[0].modelId, 'model-1');
-    assert.equal(contexts[0].source, 'risuai');
-    assert.equal(contexts[1].callId, 'tool-call-1');
-    assert.equal(contexts[1].signal.aborted, false);
+    assert.equal(contexts[0].callId, 'tool-call-1');
+    assert.equal(contexts[0].signal.aborted, false);
 });
 
 test('requires verified sender, matching claimed sender, and actual callback channel', async t => {
@@ -136,7 +133,7 @@ test('spoofed, wrong-method, and wrong-protocol registration replies cannot mark
         const reply = host.registrationReply(registration);
         host.deliver(reply, 'response', { sender: 'untrusted', channel: `${reply.protocol}.v1/response` });
         host.deliver({ ...reply, method: 'tools/not-register' });
-        host.deliver({ ...reply, protocol: reply.protocol === 'hook-ipc' ? 'tool-ipc' : 'hook-ipc' });
+        host.deliver({ ...reply, protocol: 'unrelated-ipc' });
     }
     await flush();
     assert.equal(host.statuses.some(status => status.state === 'connected'), false);
@@ -171,36 +168,35 @@ test('deduplicates pending and completed calls, replays each envelope, and rejec
     assert.equal(host.responses(conflict)[0].error.code, 'INVALID_ENVELOPE');
 });
 
-test('deduplicates prehook calls while keeping hook and tool call ID namespaces separate', async t => {
-    let hooks = 0, tools = 0;
-    const host = harness(t, {
-        preHook: async value => { hooks++; return value; },
-        onTool: async () => { tools++; return '{}'; },
-    });
+test('validates optional metadata-list offsets without rejecting ordinary searches or #id fetches', async t => {
+    const args = [];
+    const host = harness(t, { onTool: async value => { args.push(value); return '{"documents":[]}'; } });
     await host.bridge.ready;
-    const first = host.hook('shared-id');
-    const duplicate = host.hook('shared-id');
-    const tool = host.tool('shared-id');
-    host.deliver(first); host.deliver(duplicate); host.deliver(tool);
+    const accepted = [{ turn: 'turn-code', query: '*' }, { turn: 'turn-code', query: '*', offset: 0 },
+        { turn: 'turn-code', query: '*', offset: 3 }, { turn: 'turn-code', query: '#3 #7' }];
+    const rejected = [undefined, null, '3', -1, 1.5, NaN, Infinity].map(offset => ({ turn: 'turn-code', query: '*', offset }));
+    rejected.push({ turn: 'turn-code', query: 'Orchard', offset: 0 }, { query: '*' }, { turn: 'turn-code' });
+    const goodCalls = accepted.map((value, i) => host.tool(`good-offset-${i}`, value));
+    const badCalls = rejected.map((value, i) => host.tool(`bad-offset-${i}`, value));
+    for (const call of [...goodCalls, ...badCalls]) host.deliver(call);
     await flush();
-    assert.equal(hooks, 1);
-    assert.equal(tools, 1);
-    assert.deepEqual(host.responses(duplicate)[0].result, { messages });
+    assert.deepEqual(args, accepted);
+    for (const call of goodCalls) assert.equal(host.responses(call)[0].type, 'response');
+    for (const call of badCalls) assert.equal(host.responses(call)[0].error.code, 'SCHEMA_VALIDATION_FAILED');
 });
 
-test('cancellation settles both hook and tool calls even if handlers ignore abort, and prevents late delivery from executing', async t => {
+test('cancellation settles tool calls even if handlers ignore abort, and prevents late delivery from executing', async t => {
     const held = deferred();
     const signals = [];
     let executions = 0;
     const host = harness(t, {
-        preHook: (_, context) => { signals.push(context.signal); executions++; return held.promise; },
         onTool: (_, context) => { signals.push(context.signal); executions++; return held.promise; },
     });
     await host.bridge.ready;
-    for (const call of [host.hook(), host.tool()]) {
+    for (const call of [host.tool()]) {
         host.deliver(call);
         await flush();
-        host.deliver(host.request(call.protocol, `${call.protocol === 'hook-ipc' ? 'hooks' : 'tools'}/cancel`, { callId: call.params.callId }));
+        host.deliver(host.request('tool-ipc', 'tools/cancel', { callId: call.params.callId }));
         await flush();
         assert.equal(host.responses(call)[0].error.code, 'CANCELLED');
     }
@@ -211,7 +207,7 @@ test('cancellation settles both hook and tool calls even if handlers ignore abor
     host.deliver(late);
     await flush();
     assert.equal(host.responses(late)[0].error.code, 'CANCELLED');
-    assert.equal(executions, 2);
+    assert.equal(executions, 1);
     held.reject(new Error('Late rejection must be observed.'));
     await flush();
     assert.equal(host.responses(late).length, 1);
@@ -252,19 +248,35 @@ test('expired deliveries do not invoke handlers', async t => {
 
 test('malformed handler results and handler failures are errors, without leaking exception contents', async t => {
     const host = harness(t, {
-        preHook: async () => [{ role: 'user', content: 7 }],
         onTool: async args => { if (args.query === 'throw') throw new Error('private wiki body'); return { not: 'a string' }; },
     });
     await host.bridge.ready;
-    const badHook = host.hook();
     const badTool = host.tool();
     const rejected = host.tool('throws', { turn: 'turn-code', query: 'throw' });
-    for (const call of [badHook, badTool, rejected]) host.deliver(call);
+    for (const call of [badTool, rejected]) host.deliver(call);
     await flush();
-    assert.equal(host.responses(badHook)[0].error.code, 'SCHEMA_VALIDATION_FAILED');
     assert.equal(host.responses(badTool)[0].error.code, 'SCHEMA_VALIDATION_FAILED');
     assert.equal(host.responses(rejected)[0].error.code, 'INTERNAL_ERROR');
     assert.doesNotMatch(JSON.stringify(host.responses(rejected)), /private wiki body/);
+});
+
+test('expected retrieval rejections retain safe protocol errors and never become empty successful data', async t => {
+    const host = harness(t, { onTool: async args => {
+        if (args.query === 'empty') return '';
+        throw new BardWikiError('REQUEST_UNAVAILABLE', 'Copy the turn from the current catalogue.');
+    } });
+    await host.bridge.ready;
+    const unavailable = host.tool('unavailable');
+    const empty = host.tool('empty', { turn: 'turn-code', query: 'empty' });
+    host.deliver(unavailable);
+    host.deliver(empty);
+    await flush();
+    assert.deepEqual(host.responses(unavailable)[0].error, {
+        code: 'REQUEST_UNAVAILABLE', message: 'Copy the turn from the current catalogue.', retryable: false,
+    });
+    assert.equal(host.responses(unavailable)[0].type, 'error');
+    assert.equal(host.responses(unavailable)[0].result, undefined);
+    assert.equal(host.responses(empty)[0].error.code, 'SCHEMA_VALIDATION_FAILED');
 });
 
 test('invalid requests and unsupported protocol versions return PM error envelopes without execution', async t => {
@@ -274,7 +286,7 @@ test('invalid requests and unsupported protocol versions return PM error envelop
     const extra = host.tool('extra', { turn: 'turn-code', query: 'x', unknown: true });
     const version = host.tool('version', undefined, { version: 2 });
     const badNonce = host.request('tool-ipc', 'tools/challenge', { nonce: 123 });
-    const missing = host.request('hook-ipc', 'hooks/call', { hookId: 'context' });
+    const missing = host.request('tool-ipc', 'tools/call', {});
     const unknown = host.tool('unknown');
     unknown.params.functionId = 'other';
     for (const call of [extra, version, badNonce, missing, unknown]) host.deliver(call);
@@ -288,14 +300,14 @@ test('invalid requests and unsupported protocol versions return PM error envelop
 });
 
 for (const response of [
-    { result: { ok: true, registered: [] } },
-    { result: { ok: false, registered: ['context'], errors: [{ id: 'context', reason: 'invalid' }] } },
+    { result: {} },
+    { result: { ok: false } },
     { type: 'error', error: { code: 'SCHEMA_VALIDATION_FAILED', message: 'Registration rejected.' } },
     { type: 'error', error: null },
-]) test(`registration rejects malformed/failed hook response ${JSON.stringify(response)}`, async t => {
+]) test(`registration rejects malformed/failed tool response ${JSON.stringify(response)}`, async t => {
     const host = harness(t, { autoRegister: false });
     await flush();
-    for (const registration of host.registrations()) host.deliver(host.registrationReply(registration, registration.protocol === 'hook-ipc' ? response : {}));
+    for (const registration of host.registrations()) host.deliver(host.registrationReply(registration, response));
     assert.equal(await host.bridge.ready, false);
     assert.equal(host.statuses.at(-1).state, 'error');
 });
@@ -310,7 +322,7 @@ test('registration timeout is actionable and a PM loaded later is automatically 
     assert.match(host.statuses.at(-1).message, /timed out.*whitelist/);
     t.mock.timers.tick(5000);
     await flush();
-    const retry = host.registrations().slice(-2);
+    const retry = host.registrations().slice(-1);
     for (const registration of retry) host.deliver(host.registrationReply(registration));
     await flush();
     assert.equal(host.statuses.at(-1).state, 'connected');
@@ -324,7 +336,6 @@ test('explicit reconnect coalesces attempts, recognizes new PM instances, and ig
     host.deliver(oldCall);
     await flush();
     host.instances['tool-ipc'] = 'pm-tools-2';
-    host.instances['hook-ipc'] = 'pm-hooks-2';
     const first = host.bridge.reconnect();
     const second = host.bridge.reconnect();
     assert.equal(first, second);
@@ -337,7 +348,7 @@ test('explicit reconnect coalesces attempts, recognizes new PM instances, and ig
     assert.equal(executions, 2);
     assert.equal(host.responses(stale).length, 0);
     assert.equal(host.responses(fresh)[0].result.callId, 'before-restart');
-    assert.equal(host.registrations().length, 4);
+    assert.equal(host.registrations().length, 2);
 });
 
 test('authenticated calls from a restarted PM trigger re-registration and cancel old active work', async t => {
@@ -355,7 +366,7 @@ test('authenticated calls from a restarted PM trigger re-registration and cancel
     assert.equal(signal.aborted, true);
     assert.equal(host.responses(old)[0].error.code, 'CANCELLED');
     assert.deepEqual(host.responses(challenge)[0].result, { nonce: 'new-manager' });
-    assert.equal(host.registrations().length, 4);
+    assert.equal(host.registrations().length, 2);
     held.resolve('{}');
 });
 
@@ -363,11 +374,10 @@ test('periodic registration discovers a silent PM restart without executing a pr
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const host = harness(t);
     await host.bridge.ready;
-    host.instances['hook-ipc'] = 'pm-hooks-after-reload';
     host.instances['tool-ipc'] = 'pm-tools-after-reload';
     t.mock.timers.tick(30000);
     await flush();
-    assert.equal(host.registrations().length, 4);
+    assert.equal(host.registrations().length, 2);
     assert.equal(host.statuses.at(-1).state, 'connected');
     const challenge = host.request('tool-ipc', 'tools/challenge', { nonce: 'alive' });
     host.deliver(challenge);
@@ -389,7 +399,6 @@ test('unload aborts work and unregisters once on event channels; disposed bridge
     assert.equal(host.responses(call)[0].error.code, 'CANCELLED');
     const unregister = host.sent.filter(item => item.message.method.endsWith('/unregister'));
     assert.deepEqual(unregister.map(item => [item.channel, item.message.params]), [
-        ['hook-ipc.v1/event', { hookId: 'context' }],
         ['tool-ipc.v1/event', { toolId: 'bardwiki' }],
     ]);
     assert.equal(host.statuses.at(-1).state, 'disposed');
@@ -408,4 +417,144 @@ test('disposal settles a pending registration rather than waiting for its deadli
     await host.bridge.dispose();
     assert.equal(await host.bridge.ready, false);
     assert.equal(host.statuses.at(-1).state, 'disposed');
+});
+
+// Exercise the shipped PM implementation rather than a second implementation of its
+// envelopes, schema validator, startup gate, external-tool execution, or error parser.
+// Only RisuAI channel transport and PM's persisted configuration store are adapters.
+async function actualProviderManager(api, store) {
+    const source = await readFile(new URL('../provider-manager-v1.21.0.js', import.meta.url), 'utf8');
+    const tree = parse(source, { ecmaVersion: 'latest' });
+    const body = tree.body.at(-1).expression.argument.callee.body.body;
+    const declarations = new Map();
+    for (const node of body) {
+        if (node.type === 'FunctionDeclaration') declarations.set(node.id.name, node);
+        if (node.type === 'VariableDeclaration') {
+            for (const declaration of node.declarations) {
+                if (declaration.id.type === 'Identifier') declarations.set(declaration.id.name, declaration);
+            }
+        }
+    }
+    // Names are pinned to v1.21.0 deliberately: a different bundle must not silently
+    // fall back to mocked protocol behavior or skip its real schema validation.
+    const names = [
+        'BS', 'Ba', 'Da', 'FS', 'Fa', 'GS', 'Ga', 'Ha', 'JS', 'Ja', 'KS', 'La', 'Na',
+        'QS', 'Qa', 'US', 'Ua', 'VS', 'Va', 'WS', 'Wa', 'XS', 'Xa', 'YS', 'Ya', 'ZS',
+        'Za', 'eA', 'ec', 'iA', 'ic', 'ja', 'nA', 'nc', 'oA', 'oc', 'qS', 'rA', 'sA', 'tA', 'za',
+    ];
+    const nodes = names.map(name => {
+        assert.ok(declarations.has(name), `Missing actual PM v1.21.0 runtime declaration: ${name}`);
+        return declarations.get(name);
+    }).sort((left, right) => left.start - right.start);
+    const runtime = nodes.map(node =>
+        `${node.type === 'VariableDeclarator' ? 'var ' : ''}${source.slice(node.start, node.end)};`).join('\n');
+    const createManager = new Function('cr', 'Vu', 'yo', 'Q', '$i', 'navigator', 'confirm', `${runtime}\nreturn sA;`);
+    const quietLogger = () => ({ debug() {}, info() {}, warn() {}, error() {} });
+    return createManager(api, store, quietLogger, '1.21.0', randomUUID, { language: 'en-US' }, () => true);
+}
+
+test('actual PM v1.21 registers, challenges, validates, and preserves nonempty tool results and explicit errors without hooks', async t => {
+    const channels = new Map();
+    const deliveries = [];
+    const channelApi = pluginName => ({
+        addPluginChannelListener(channel, callback) {
+            channels.set(`${pluginName}:${channel}`, callback);
+        },
+        postPluginChannelMessage(target, channel, message) {
+            deliveries.push({ from: pluginName, target, channel, message: structuredClone(message) });
+            const callback = channels.get(`${target}:${channel}`);
+            assert.ok(callback, `No listener for ${target}:${channel}`);
+            callback(structuredClone(message), { sender: pluginName, channel });
+        },
+        onUnload() {},
+    });
+    const store = {
+        externalToolPlugins: [],
+        toolSettings: { tools: [] },
+        findExternalTool(pluginName, toolId) {
+            return this.externalToolPlugins.find(entry => entry.pluginName === pluginName)?.tools.find(tool => tool.id === toolId);
+        },
+        async setExternalTool(pluginName, tool) {
+            let plugin = this.externalToolPlugins.find(entry => entry.pluginName === pluginName);
+            if (!plugin) {
+                plugin = { pluginName, tools: [] };
+                this.externalToolPlugins.push(plugin);
+            }
+            const entry = { id: tool.id, status: 'online', tool };
+            const index = plugin.tools.findIndex(value => value.id === tool.id);
+            if (index < 0) plugin.tools.push(entry);
+            else plugin.tools[index] = entry;
+        },
+        async setExternalToolInvalid(_pluginName, _toolId, reason) { assert.fail(reason); },
+        async setExternalToolStatus(pluginName, toolId, status) {
+            this.findExternalTool(pluginName, toolId).status = status;
+        },
+        async setExternalPluginToolsStatus(pluginName, status) {
+            const plugin = this.externalToolPlugins.find(entry => entry.pluginName === pluginName);
+            for (const tool of plugin?.tools ?? []) tool.status = status;
+        },
+    };
+    const pm = await actualProviderManager(channelApi('provider-manager'), store);
+    pm.init();
+    const evidence = { documents: [{ id: 3, title: 'Orchard', content: 'Persisted wiki evidence absent from context.' }], skipped: [] };
+    const listing = { documents: [{ id: 3, title: 'Orchard', aliases: ['Apple grove'] }], skipped: [], nextOffset: 1 };
+    let executions = 0;
+    const bridge = createProviderBridge(channelApi('grep-bardwiki'), {
+        onTool: async args => {
+            executions++;
+            if (args.query === 'unavailable') throw new BardWikiError('REQUEST_UNAVAILABLE', 'Use the current catalogue turn.');
+            if (args.query === 'internal') throw new Error('private filesystem path and wiki body');
+            if (args.query === 'empty') return '';
+            return JSON.stringify(args.query === '*' ? listing : evidence);
+        },
+    });
+    t.after(async () => { await bridge.dispose(); pm.dispose(); });
+    assert.equal(await bridge.ready, true);
+    assert.equal(store.findExternalTool('grep-bardwiki', 'bardwiki').status, 'online');
+    const challenge = await pm.challenge('grep-bardwiki');
+    assert.equal(typeof challenge.nonce, 'string');
+    const target = {
+        pluginName: 'grep-bardwiki', toolId: TOOL_DEFINITION.id, functionId: 'grep',
+        tool: TOOL_DEFINITION, function: TOOL_DEFINITION.functions[0],
+    };
+    let sequence = 0;
+    const execute = args => pm.execute({
+        id: `actual-pm-call-${++sequence}`, name: 'grep_bardwiki', arguments: JSON.stringify(args),
+    }, target);
+    const fetched = await execute({ turn: 'catalogue-turn', query: '#3' });
+    assert.equal(fetched.isError, false);
+    assert.deepEqual(JSON.parse(fetched.text), evidence);
+    assert.match(fetched.text, /Persisted wiki evidence absent from context/);
+    const listed = await execute({ turn: 'catalogue-turn', query: '*', offset: 0 });
+    assert.equal(listed.isError, false);
+    assert.deepEqual(JSON.parse(listed.text), listing);
+    for (const [query, code, message] of [
+        ['unavailable', 'REQUEST_UNAVAILABLE', 'Use the current catalogue turn.'],
+        ['internal', 'INTERNAL_ERROR', 'The BardWiki handler failed.'],
+        ['empty', 'SCHEMA_VALIDATION_FAILED', 'BardWiki returned an invalid response.'],
+    ]) {
+        const result = await execute({ turn: 'catalogue-turn', query });
+        assert.equal(result.isError, true);
+        assert.deepEqual(JSON.parse(result.text), { ok: false, error: { code, message, retryable: false } });
+        assert.equal(result.summary.success, false);
+        assert.doesNotMatch(result.text, /private filesystem path|wiki body/);
+    }
+    const beforeInvalid = executions;
+    for (const args of [
+        { turn: 'catalogue-turn', query: '*', offset: -1 },
+        { turn: 'catalogue-turn', query: '*', offset: 0.5 },
+        { turn: 'catalogue-turn', query: '*', offset: '0' },
+        { turn: 'catalogue-turn', query: '#3', offset: 0 },
+        { query: '#3' },
+    ]) {
+        const invalid = await execute(args);
+        assert.equal(invalid.isError, true);
+        assert.equal(JSON.parse(invalid.text).error.code, 'SCHEMA_VALIDATION_FAILED');
+    }
+    assert.equal(executions, beforeInvalid);
+    assert.equal(store.findExternalTool('grep-bardwiki', 'bardwiki').status, 'online');
+    assert.equal(deliveries.every(delivery => delivery.channel.startsWith('tool-ipc.v1/')), true);
+    const response = deliveries.find(delivery => delivery.message.result?.data?.includes('Persisted wiki evidence'));
+    assert.ok(response);
+    assert.equal(response.message.result.callId, 'actual-pm-call-1');
 });
